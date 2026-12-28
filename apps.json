@@ -1,45 +1,50 @@
 {
-  "apps": [
-    {
-      "appPermissions": {
-        "entitlements": [],
-        "privacy": {}
-      },
-      "bundleIdentifier": "com.cyi.fleet",
-      "category": "utilities",
-      "developerName": "cyi122",
-      "downloadURL": "https://github.com/cyi122/jiandui/releases/download/v0.3.10/fleet-ios-unsigned.ipa",
-      "iconURL": "https://raw.githubusercontent.com/cyi122/jiandui/yi-fleet-v1/src-tauri/icons/icon.png",
-      "localizedDescription": "舰队是多 AI 成员协作应用：群聊里指挥官派活、成员一起回答，最后汇总。不内置任何 API Key/额度，用 API 成员请填自己的 Key，网页成员登录即可。基于 ldjx7 的叠号（Apache-2.0）二次开发。覆盖安装前请先在应用内导出加密备份。",
-      "name": "舰队",
-      "screenshots": [],
-      "size": 22413878,
-      "subtitle": "多 AI 成员群聊与指挥官派活",
-      "tintColor": "#007AFF",
-      "version": "0.3.10",
-      "versionDate": "2026-12-20T15:19:57Z",
-      "versionDescription": "键盘进会话不再自动弹；多气泡逐条拆开显示；新消息横幅与未读红点更准；长消息显示更稳；更新说明只说人话。不内置 Key，需填自己的。",
-      "versions": [
-        {
-          "buildVersion": "0.3.10",
-          "date": "2026-12-20T15:19:57Z",
-          "downloadURL": "https://github.com/cyi122/jiandui/releases/download/v0.3.10/fleet-ios-unsigned.ipa",
-          "localizedDescription": "键盘进会话不再自动弹；多气泡逐条拆开显示；新消息横幅与未读红点更准；长消息显示更稳；更新说明只说人话。不内置 Key，需填自己的。",
-          "minOSVersion": "16.0",
-          "size": 22413878,
-          "version": "0.3.10"
-        }
-      ]
-    }
-  ],
+  "name": "舰队",
+  "identifier": "com.cyi.fleet.source",
+  "subtitle": "多 AI 成员群聊与指挥官派活",
   "description": "舰队官方自建源（SideStore / AltStore / LiveContainer）。不内置 API Key/额度，需填自己的 Key；网页成员登录即可。iOS 包为未签名构建，需自签安装。",
+  "iconURL": "https://raw.githubusercontent.com/cyi122/jiandui/yi-fleet-v1/src-tauri/icons/icon.png",
+  "website": "https://github.com/cyi122/jiandui",
+  "tintColor": "#007AFF",
   "featuredApps": [
     "com.cyi.fleet"
   ],
-  "iconURL": "https://raw.githubusercontent.com/cyi122/jiandui/yi-fleet-v1/src-tauri/icons/icon.png",
-  "name": "舰队",
-  "news": [],
-  "subtitle": "多 AI 成员群聊与指挥官派活",
-  "tintColor": "#007AFF",
-  "website": "https://github.com/cyi122/jiandui"
+  "apps": [
+    {
+      "name": "舰队",
+      "bundleIdentifier": "com.cyi.fleet",
+      "developerName": "cyi122",
+      "subtitle": "多 AI 成员群聊与指挥官派活",
+      "localizedDescription": "舰队是多 AI 成员协作应用：群聊里指挥官派活、成员一起回答，最后汇总。不内置任何 API Key/额度，用 API 成员请填自己的 Key，网页成员登录即可。基于 ldjx7 的叠号（Apache-2.0）二次开发。覆盖安装前请先在应用内导出加密备份。",
+      "iconURL": "https://raw.githubusercontent.com/cyi122/jiandui/yi-fleet-v1/src-tauri/icons/icon.png",
+      "tintColor": "#007AFF",
+      "category": "utilities",
+      "screenshots": [],
+      "version": "0.3.10",
+      "versionDate": "2026-12-20T15:19:57Z",
+      "versionDescription": "键盘进会话不再自动弹；多气泡逐条拆开显示；新消息横幅与未读红点更准；长消息显示更稳；更新说明只说人话。不内置 Key，需填自己的。",
+      "downloadURL": "https://github.com/cyi122/jiandui/releases/download/v0.3.10/fleet-ios-unsigned.ipa",
+      "size": 22413878,
+      "versions": [
+        {
+          "version": "0.3.10",
+          "buildVersion": "0.3.10",
+          "date": "2026-12-20T15:19:57Z",
+          "localizedDescription": "键盘进会话不再自动弹；多气泡逐条拆开显示；新消息横幅与未读红点更准；长消息显示更稳；更新说明只说人话。不内置 Key，需填自己的。",
+          "downloadURL": "https://github.com/cyi122/jiandui/releases/download/v0.3.10/fleet-ios-unsigned.ipa",
+          "size": 22413878,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "用于扫描局域网同步二维码，快速导入账号与登录态",
+          "NSLocalNetworkUsageDescription": "用于局域网多端加密同步账号与登录态",
+          "NSMicrophoneUsageDescription": "用于在 AI 助手页面中进行实时语音对话"
+        }
+      }
+    }
+  ],
+  "news": []
 }
