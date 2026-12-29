@@ -14,6 +14,15 @@ const pkg = JSON.parse(
 
 export default defineConfig({
   clearScreen: false,
+  build: {
+    // Android minSdk is 24 and old devices (e.g. Mi 6X, Android 9) ship
+    // WebView Chrome 74, which cannot parse ?? / ?. (Chrome 80+) — the
+    // whole module failed to parse and the app opened to a white screen.
+    // Transpile syntax down to chrome74; runtime APIs newer than that
+    // must be avoided/polyfilled in src.
+    target: "chrome74",
+    cssTarget: "chrome74",
+  },
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },

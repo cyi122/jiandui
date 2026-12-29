@@ -51,12 +51,12 @@ function interpolate(message: string, values: MessageValue[]): string {
 }
 
 export function t(source: string, ...values: MessageValue[]): string {
-  const message = language === "en" && Object.hasOwn(translations, source) ? translations[source] : source;
+  const message = language === "en" && Object.prototype.hasOwnProperty.call(translations, source) ? translations[source] : source;
   return interpolate(message, values);
 }
 
 export function tHtml(source: string, ...values: MessageValue[]): string {
-  const message = language === "en" && Object.hasOwn(translations, source) ? escapeHtml(translations[source]) : source;
+  const message = language === "en" && Object.prototype.hasOwnProperty.call(translations, source) ? escapeHtml(translations[source]) : source;
   return interpolate(message, values);
 }
 
@@ -496,10 +496,10 @@ export function tBackend(source: string): string {
     return source;
   }
   const trimmed = source.trim();
-  if (Object.hasOwn(translations, trimmed)) {
+  if (Object.prototype.hasOwnProperty.call(translations, trimmed)) {
     return translations[trimmed];
   }
-  if (Object.hasOwn(BACKEND_EXACT_EN, trimmed)) {
+  if (Object.prototype.hasOwnProperty.call(BACKEND_EXACT_EN, trimmed)) {
     return BACKEND_EXACT_EN[trimmed];
   }
   for (const [re, formatter] of BACKEND_PATTERN_RULES) {
