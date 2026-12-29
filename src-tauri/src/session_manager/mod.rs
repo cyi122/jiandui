@@ -981,7 +981,9 @@ pub struct SessionManager {
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
   #[cfg(windows)]
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
-  #[cfg(windows)]
+  // 全平台存在：轮询带缓存读（read_protocol_cookie_header_cached_for_key）
+  // 与 invalidate 均不限 Windows，字段若 cfg(windows) 会在 iOS/macOS
+  // 触发 E0609（构建 #42）。
   windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
   #[cfg(any(desktop, target_os = "android"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
@@ -1087,7 +1089,6 @@ impl SessionManager {
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(windows)]
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
-      #[cfg(windows)]
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(any(desktop, target_os = "android"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
