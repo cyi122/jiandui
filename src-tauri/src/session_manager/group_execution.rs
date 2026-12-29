@@ -42,6 +42,22 @@ fn split_trailing_pure_link_bubble(text: &str) -> Option<(String, String)> {
   crate::reply_capture::split_trailing_pure_link_bubble(text)
 }
 
+/// 协议错误是否发生在提交之前（连接/握手/鉴权阶段，prompt 根本
+/// 没发出去）。这类错误绝不能启动历史回拉 watcher / 引导同步：
+/// 历史尾部是上一轮回复，回拉会把旧气泡填进本轮并清掉报错
+/// （2026-12-29 iOS 群聊 429 后旧回复串话、报错消失）。
+pub(super) fn protocol_error_pre_submit(reason: &str) -> bool {
+  [
+    "WS 连接失败", "WS 连接超时", "代理隧道建立失败",
+    "Msg1 发送失败", "Msg2 读取", "Msg2 Ping", "Msg3 失败",
+    "Msg3 发送失败", "Noise 密钥生成失败", "Noise 初始化失败",
+    "Noise Msg1 失败", "Noise Msg2 解密失败", "Noise 切换传输态失败",
+    "网关地址缺少主机名", "鉴权请求失败", "鉴权响应解析失败",
+    "获取 token 失败", "token JSON 无效", "缺少 gateway auth_token",
+    "初始化 Muse 协议客户端失败", "chat.subscribe 发送失败",
+  ].iter().any(|pat| reason.contains(pat))
+}
+
 /// 仅 context 上限才自动新开对话续答一次；额度/限流/图片等一律不重试。
 pub(super) fn context_limit_should_retry(kind: &str, already_retried: bool) -> bool {
   kind == "context" && !already_retried
@@ -189,17 +205,26 @@ impl SessionManager {
         let now = tokio::time::Instant::now();
         if now >= hard_deadline || now >= idle_deadline { break; }
         // 本地已有文本（本轮 + 已补气泡）与消息存活检查。
-        let existing: Option<Vec<String>> = {
+        // existing=本轮已有气泡（回拉 hint 锚定）；known 另含同成员
+        // 此前轮次气泡，只作去重基线——提交未达服务端时历史尾部
+        // 是上一轮，旧气泡绝不能判为本轮新回复填回来。
+        let existing_known: Option<(Vec<String>, Vec<String>)> = {
           let locked = mgr.inner.lock().await;
           locked.store.group_chats.iter().find(|g| g.id == group_id).and_then(|g| {
-            if !g.messages.iter().any(|m| m.id == initial_msg_id) { return None; }
-            Some(g.messages.iter()
+            let pos = g.messages.iter().position(|m| m.id == initial_msg_id)?;
+            let existing: Vec<String> = g.messages.iter()
               .filter(|m| m.id == initial_msg_id
                 || m.reply_to_id.as_deref() == Some(initial_msg_id.as_str()))
-              .map(|m| m.content.clone()).collect())
+              .map(|m| m.content.clone()).collect();
+            let mut known = existing.clone();
+            known.extend(g.messages[..pos].iter()
+              .filter(|m| m.sender.as_ref() == Some(&member_key)
+                && !m.content.trim().is_empty())
+              .map(|m| m.content.clone()));
+            Some((existing, known))
           })
         };
-        let Some(existing) = existing else { break; };
+        let Some((existing, known)) = existing_known else { break; };
         let hint = existing.join("\n\n");
         let bubbles = Self::fetch_history_bubbles_for_member(
           &member_key.provider_id,
@@ -216,7 +241,7 @@ impl SessionManager {
           _ => continue,
         };
         if *cancel_rx.borrow() { break; }
-        let fresh = protocol_followup_new_bubbles(&existing, &bubbles);
+        let fresh = protocol_followup_new_bubbles(&known, &bubbles);
         if fresh.is_empty() { continue; }
         let mut cleaned = Vec::new();
         for (rid, text) in fresh {
@@ -1398,7 +1423,11 @@ break;
           || member_key.provider_id.capabilities().no_webview_fallback
         {
           // 不回落 WebView 的成员（回落会把群消息写进单聊记录）。
-          let reason = if member_key.provider_id.capabilities().history_pullback
+          let pre_submit = protocol_error_pre_submit(&reason);
+          let reason = if pre_submit {
+            // prompt 没发出去：同步只会拉到上一轮旧回复，不引导同步。
+            format!("{reason}。消息尚未发出，请稍后点「重试」。")
+          } else if member_key.provider_id.capabilities().history_pullback
             == HistoryPullback::ProtocolHistory
             && !reason.contains("同步回复")
           {
@@ -1419,8 +1448,9 @@ break;
           // 自动填回主消息，不必等用户手动点「同步回复」。
           // （此前 watcher 只在 Ok 路径启动，零回复永远等不到补救，
           // 是小豆时好时坏零回复的一环。）
-          if member_key.provider_id.capabilities().history_pullback
-            == HistoryPullback::ProtocolHistory
+          if !pre_submit
+            && member_key.provider_id.capabilities().history_pullback
+              == HistoryPullback::ProtocolHistory
           {
             self.spawn_group_protocol_followup_watcher(
               app,
@@ -4463,6 +4493,22 @@ break;
 #[cfg(test)]
 mod protocol_followup_tests {
   use super::*;
+
+  #[test]
+  fn pre_submit_errors_block_history_pullback() {
+    // 2026-12-29 iOS 群聊：429 连接失败后 watcher 回拉上一轮
+    // 旧气泡填进本轮、报错被清掉。连接/握手类错误必须判未提交。
+    assert!(protocol_error_pre_submit(
+      "Muse Noise WS 连接失败: HTTP error: 429 Too Many Requests"
+    ));
+    assert!(protocol_error_pre_submit("Muse Noise WS 连接超时"));
+    assert!(protocol_error_pre_submit("Muse 鉴权请求失败: timeout"));
+    // 提交后失败（空回复/暂未收到完整回复）仍走回拉兜底。
+    assert!(!protocol_error_pre_submit(
+      "Muse Noise 暂未收到完整回复，切换 WebView 兜底"
+    ));
+    assert!(!protocol_error_pre_submit("这轮没有返回可显示的回复"));
+  }
 
   #[test]
   fn followup_bubbles_keep_pure_link_second_bubble_and_dedupe_id_text() {

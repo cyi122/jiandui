@@ -20,3 +20,22 @@ if (existsSync(tauriBin)) {
 } else {
   console.warn("[prepare-icons] tauri CLI not found, only decoded icon.png");
 }
+
+// 安卓自适应图标只显示前景中央约 2/3，源图本身又带白边，
+// 直接用 tauri 生成的前景会让气泡缩成一小团（6X 实机确认）。
+// 负 inset 把前景放大 1.25 倍，气泡占满图标，白底仍铺满。
+const adaptiveIconPath = join(
+  root,
+  "src-tauri/icons/android/mipmap-anydpi-v26/ic_launcher.xml",
+);
+writeFileSync(
+  adaptiveIconPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+  <foreground>
+    <inset android:drawable="@mipmap/ic_launcher_foreground" android:inset="-12%" />
+  </foreground>
+  <background android:drawable="@color/ic_launcher_background" />
+</adaptive-icon>
+`,
+);

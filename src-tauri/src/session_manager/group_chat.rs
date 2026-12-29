@@ -2678,7 +2678,7 @@ impl SessionManager {
     group_id: &str,
     msg_id: &str,
   ) -> Result<ManagerSnapshot, String> {
-    let (member_key, bound_url, existing, created_at_ms, previous_status, proxy) = {
+    let (member_key, bound_url, existing, known, created_at_ms, previous_status, proxy) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
@@ -2712,7 +2712,15 @@ impl SessionManager {
       existing.extend(group.messages.iter()
         .filter(|m| m.reply_to_id.as_deref() == Some(msg_id))
         .map(|m| m.content.clone()));
-      (member_key, bound, existing, target.created_at_ms, target.status, proxy)
+      // known 另含同成员此前轮次气泡作去重基线：提交未达服务端
+      // （如 429 连接失败）时历史尾部是上一轮，手动同步也不能把
+      // 旧气泡填进本轮清掉报错。
+      let mut known = existing.clone();
+      known.extend(group.messages[..msg_idx].iter()
+        .filter(|m| m.sender.as_ref() == Some(&member_key)
+          && !m.content.trim().is_empty())
+        .map(|m| m.content.clone()));
+      (member_key, bound, existing, known, target.created_at_ms, target.status, proxy)
     };
     let base_key = base_account_key(&member_key);
     let cookie = self.read_protocol_cookie_header_for_key(app, &base_key).await.unwrap_or_default();
@@ -2742,7 +2750,7 @@ impl SessionManager {
             member_key.provider_id.as_str(),
             b.len()
           );
-          fresh = super::group_execution::protocol_followup_new_bubbles(&existing, &b);
+          fresh = super::group_execution::protocol_followup_new_bubbles(&known, &b);
           if !fresh.is_empty() {
             break;
           }

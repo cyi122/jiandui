@@ -1743,22 +1743,64 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .map(str::trim)
     .filter(|s| !s.is_empty());
   let desc = display
-    .and_then(|d| d.get("summary").or_else(|| d.get("description")).or_else(|| d.get("subtitle")))
+    .and_then(|d| {
+      d.get("summary")
+        .or_else(|| d.get("description"))
+        .or_else(|| d.get("short_explanation"))
+        .or_else(|| d.get("subtitle"))
+        .or_else(|| d.get("body"))
+        .or_else(|| d.get("observed_command"))
+        .or_else(|| d.get("host"))
+        .or_else(|| d.get("policy_subject"))
+    })
     .or_else(|| item.get("summary"))
     .or_else(|| item.get("description"))
+    .or_else(|| item.get("short_explanation"))
+    .or_else(|| item.get("reason"))
+    .or_else(|| item.get("message"))
+    .or_else(|| item.get("prompt"))
+    .or_else(|| item.get("observed_command"))
     .or_else(|| item.get("command"))
     .or_else(|| item.get("destination"))
+    .or_else(|| item.get("host"))
+    .or_else(|| item.get("policy_subject"))
+    .or_else(|| item.get("url"))
+    .or_else(|| item.get("domain"))
     .or_else(|| item.get("connector_slug"))
     .and_then(|v| v.as_str())
     .map(str::trim)
     .filter(|s| !s.is_empty());
 
-  let summary = match (title, desc) {
+  let host_hint = item
+    .get("host")
+    .or_else(|| display.and_then(|d| d.get("host")))
+    .or_else(|| item.get("policy_subject"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let cmd_hint = item
+    .get("observed_command")
+    .or_else(|| display.and_then(|d| d.get("observed_command")))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let mut summary = match (title, desc) {
     (Some(t), Some(d)) if t != d => format!("{t}：{d}"),
     (Some(t), _) => t.to_string(),
     (_, Some(d)) => d.to_string(),
     _ => "Muse 请求授权确认".to_string(),
   };
+  if let Some(h) = host_hint {
+    if !summary.to_ascii_lowercase().contains(&h.to_ascii_lowercase()) {
+      summary.push_str(&format!(" ({h})"));
+    }
+  }
+  if let Some(cmd) = cmd_hint {
+    let short_cmd: String = cmd.chars().take(120).collect();
+    if !summary.contains(&short_cmd) {
+      summary.push_str(&format!(" · {short_cmd}"));
+    }
+  }
 
   let mut options = Vec::new();
   let mut resolved_scope: Option<String> = None;
@@ -2185,6 +2227,52 @@ async fn upload_muse_local_file(
   Ok(())
 }
 
+fn append_muse_uploaded_file_manifest(prompt: &str, items: &[Value]) -> String {
+  let mut lines = Vec::new();
+  for item in items {
+    if item.get("type").and_then(|v| v.as_str()) != Some("file_ref") {
+      continue;
+    }
+    let Some(rel_path) = item
+      .get("path")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    else {
+      continue;
+    };
+    let clean_rel = rel_path.trim_start_matches('/');
+    if prompt.contains(clean_rel) {
+      continue;
+    }
+    let filename = item
+      .get("filename")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or(clean_rel);
+    let mime = item
+      .get("mime_type")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("application/octet-stream");
+    lines.push(format!(
+      "- {filename} ({mime})：/{clean_rel}（工作区相对路径：{clean_rel}）"
+    ));
+  }
+  if lines.is_empty() {
+    return prompt.to_string();
+  }
+  let block = format!("[已上传至工作区的参考附件]\n{}", lines.join("\n"));
+  if prompt.trim().is_empty() {
+    block
+  } else {
+    format!("{}\n\n{block}", prompt.trim_end())
+  }
+}
+
+
 async fn upload_muse_attachments(
   conn: &mut MuseNoiseConn,
   attachments: &[DirectUploadAttachment],
@@ -2255,14 +2343,20 @@ async fn connect_muse_noise(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut last_ws_err = None;
+  let mut last_ws_err: Option<String> = None;
   // 整个握手（WS 连接 + Noise Msg1/2/3）纳入 3 次 attempt：
   // 任一步传输失败都换新 keypair/request_id 重连，attempt>0
   // 刷新 creds 并切默认网关。密钥生成/Msg1 构造/confidential
   // 是确定性失败，不重试直接回。
   for attempt in 0..3 {
     if attempt > 0 {
-      tokio::time::sleep(Duration::from_millis(800)).await;
+      // 429 限流时 800ms 连撞只会加重限流：退避 4s/8s 再试。
+      let backoff_ms = if last_ws_err.as_deref().is_some_and(|e| e.contains("429")) {
+        4000 * attempt as u64
+      } else {
+        800
+      };
+      tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
     }
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
       ProtocolOutcome::Ok(c) => c,
@@ -2463,6 +2557,19 @@ fn is_muse_waiting_activity(code: &str) -> bool {
       | "tool_use"
       | "tool_call"
       | "subagent_running"
+      | "thinking"
+      | "working"
+      | "processing"
+      | "planning"
+      | "rendering"
+      | "generating"
+      | "queued"
+      | "busy"
+      | "searching"
+      | "reading"
+      | "writing"
+      | "browsing"
+      | "running"
   )
 }
 
@@ -4659,9 +4766,15 @@ async fn process_muse_event_line(
       .or_else(|| payload.get("subagent_count"))
       .and_then(|v| v.as_u64())
       .unwrap_or(0);
-    let sig = (ev_agent_id_opt.map(ToString::to_string), status_code, count);
+    let sig = (ev_agent_id_opt.map(ToString::to_string), status_code.clone(), count);
     if state.last_status_sig.as_ref() != Some(&sig) {
       state.last_status_sig = Some(sig);
+      status_sig_changed = true;
+    } else if is_muse_active_activity(&status_code)
+      && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(5)
+    {
+      // 同签名心跳也算活着：长生成期间 agent.status 不变，
+      // 不能按闲置把流掐掉（上游 v0.9.16）。
       status_sig_changed = true;
     }
   }
@@ -5266,7 +5379,7 @@ async fn stream_muse_reply(
   // 硬上限与 Cue/Dot/Hark 对齐 600s：360s 会把仍在生成的
   // 长回复按截断版定稿；闲置判定按活动事件延长，不拖死流。
   let hard_deadline = started_at + Duration::from_secs(600);
-  let mut idle_deadline = started_at + Duration::from_secs(90);
+  let mut idle_deadline = (started_at + Duration::from_secs(150)).min(hard_deadline);
   let mut last_probe_at = Instant::now();
   let mut auto_rounds = 0usize;
   let mut state = MuseStreamState {
@@ -5322,7 +5435,7 @@ async fn stream_muse_reply(
       return res;
     }
     if state.had_progress_event {
-      idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
+      idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
       state.had_progress_event = false;
     }
 
@@ -5496,7 +5609,7 @@ async fn stream_muse_reply(
         if state.last_meaningful_event_at.elapsed() < Duration::from_secs(60)
           && (is_muse_waiting_activity(&state.last_activity_code) || state.active_subagent_count > 0)
         {
-          idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
+          idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
         }
         let quiet_ready = state.saw_message_done
           && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
@@ -5670,7 +5783,7 @@ async fn stream_muse_reply(
       return res;
     }
     if state.had_progress_event {
-      idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
+      idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
       state.had_progress_event = false;
     }
   }
@@ -5907,11 +6020,15 @@ async fn send_on_connected_muse(
       Err(e) => return ProtocolOutcome::FallbackWebView(e),
     }
   };
-  let effective_prompt = if prompt.trim().is_empty() && !items.is_empty() {
+  let base_prompt = if prompt.trim().is_empty() && !items.is_empty() {
     "请查看并处理我上传的附件。"
   } else {
     prompt
   };
+  // file_ref 只给路径不给清单时模型常找不到已上传文件；
+  // 把工作区路径清单附进正文（上游 v0.9.16，已含路径则不重复）。
+  let effective_prompt_owned = append_muse_uploaded_file_manifest(base_prompt, &items);
+  let effective_prompt = effective_prompt_owned.as_str();
   if !effective_prompt.trim().is_empty() || items.is_empty() {
     items.push(serde_json::json!({ "type": "text", "text": effective_prompt }));
   }
@@ -6950,4 +7067,38 @@ mod tests {
     assert!(merged.starts_with("正在截取"), "{merged}");
     assert!(merged.contains("https://example.com/x"), "{merged}");
   }
+  #[test]
+  fn uploaded_file_manifest_lists_refs_and_filters_echo() {
+    let items = vec![
+      serde_json::json!({"type":"file_ref","path":"uploads/a.mp4","filename":"a.mp4","mime_type":"video/mp4"}),
+      serde_json::json!({"type":"text","text":"hi"}),
+    ];
+    let out = append_muse_uploaded_file_manifest("看这个视频", &items);
+    assert!(out.contains("[已上传至工作区的参考附件]"));
+    assert!(out.contains("uploads/a.mp4"));
+    // 正文已含路径时不重复附清单
+    let echo = append_muse_uploaded_file_manifest("路径 uploads/a.mp4", &items);
+    assert!(!echo.contains("[已上传至工作区的参考附件]"));
+  }
+
+  #[test]
+  fn approval_summary_includes_host_and_observed_command() {
+    let item = serde_json::json!({
+      "display": {"title": "需要授权", "short_explanation": "访问外部服务"},
+      "host": "example.com",
+      "observed_command": "curl https://example.com/x"
+    });
+    let req = build_muse_approval_request(&item, "ap1".to_string());
+    assert!(req.summary.contains("example.com"), "{}", req.summary);
+    assert!(req.summary.contains("curl https://example.com/x"), "{}", req.summary);
+  }
+
+  #[test]
+  fn waiting_activity_covers_busy_states() {
+    for code in ["thinking", "generating", "rendering", "queued", "busy", "running"] {
+      assert!(is_muse_waiting_activity(code), "{code}");
+    }
+    assert!(!is_muse_waiting_activity("idle"));
+  }
+
 }
