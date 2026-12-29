@@ -2681,20 +2681,32 @@ pub async fn send_and_stream_reply(
   let block_id = Uuid::new_v4().to_string();
 
   // Group isolation: resolve the conversation to write into.
+  // 群聊无绑定时不要走 need_create_conversation 新建：豆包服务端
+  // 对该形态报 CreateConversation 参数错误 712010202（6X 实机
+  // 复现，上游同款修复）。复用最近 conversation + 清上下文开新
+  // section 隔离群聊；账号尚无任何会话时才真新建，且此时不带
+  // conversation_init_option（见下方 option 构造）。
+  let mut force_clear_context = false;
   let (target_conv_id, target_section_id) = match dedicated_thread {
     None => (conv.conversation_id.clone(), conv.section_id.clone()),
     Some(Some(url)) => match parse_xiaodou_thread_url(url) {
       Some((cid, section)) => {
-        // 旧绑定没存 section_id 时，从最近会话里按 conversation 反查补上。
         let section = section
           .or_else(|| section_id_for_conversation(&conv.messages, &cid))
           .unwrap_or_default();
         (cid, section)
       }
-      None => (String::new(), String::new()),
+      None => {
+        force_clear_context = !conv.conversation_id.is_empty();
+        (conv.conversation_id.clone(), String::new())
+      }
     },
-    Some(None) => (String::new(), String::new()),
+    Some(None) => {
+      force_clear_context = !conv.conversation_id.is_empty();
+      (conv.conversation_id.clone(), String::new())
+    }
   };
+  let effective_clear_context = clear_context || force_clear_context;
   let mut client_meta = serde_json::Map::new();
   client_meta.insert(
     "local_conversation_id".to_string(),
@@ -2752,7 +2764,7 @@ pub async fn send_and_stream_reply(
     "meta_info": [],
     "append_fields": []
   }));
-  let body = json!({
+  let mut body = json!({
     "client_meta": Value::Object(client_meta),
     "messages": [{
       "local_message_id": local_msg_id,
@@ -2767,7 +2779,7 @@ pub async fn send_and_stream_reply(
       "agent_mode": 1,
       "tts_switch": false,
       "need_deep_think": 0,
-      "click_clear_context": clear_context,
+      "click_clear_context": effective_clear_context,
       "from_suggest": false,
       "is_regen": false,
       "is_replace": false,
@@ -2775,13 +2787,15 @@ pub async fn send_and_stream_reply(
       "resend_for_regen": false,
       "scene_type": 0,
       "unique_key": local_msg_id,
-      "need_create_conversation": target_conv_id.is_empty(),
-      "conversation_init_option": {}
+      "need_create_conversation": target_conv_id.is_empty()
     },
     "ext": {
       "client_report_scene": "gui"
     }
   });
+  if !target_conv_id.is_empty() {
+    body["option"]["conversation_init_option"] = json!({});
+  }
 
   let chat_url = format!(
     "{XIAODOU_API_ORIGIN}/chat/completion?aid={XIAODOU_AID}&device_platform=android&version_code={XIAODOU_VERSION_CODE}"

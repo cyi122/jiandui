@@ -248,8 +248,15 @@ pub fn build_commander_synthesis_instruction(
       "已达本轮协作上限（第 {round}/{max_rounds} 轮），请直接综合以上成员产出，向用户给出最终完整结论（不要再写 `@{first_example}:` 分配行）。"
     )
   };
+  let failure_note = if results.iter().any(|(_, _, r)| {
+    r.as_ref().is_err_and(|e| !e.starts_with("尚未回复"))
+  }) {
+    "\n重要：有协作者执行失败（见上 [执行失败]）。汇总必须明确标注哪位成员失败、不得声称所有成员已完成回复；结论只能基于成功回复，并说明失败成员未提供产出。"
+  } else {
+    ""
+  };
   format!(
-    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}{media_note}"
+    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}{failure_note}{media_note}"
   )
 }
 

@@ -721,6 +721,38 @@ pub fn bubble_segments(text: &str) -> Option<Vec<String>> {
       cur = Vec::new();
       continue;
     }
+    // 模型常把标记写在行尾（"Blue [[气泡]]"）或行首带正文，
+    // 整行口径会让标记原样露出（6X 汇总实机复现）。行尾/行首
+    // 标记同样分段；句中提及标记（标记后还有正文且不在行首）
+    // 不动，避免误拆讨论标记本身的回复。
+    let trimmed = line.trim();
+    let mut handled = false;
+    for marker in ["[[气泡]]", "[[bubble]]", "---气泡---", "<<<气泡>>>", "【气泡】"] {
+      if let Some(prefix) = trimmed.strip_suffix(marker) {
+        let prefix = prefix.trim_end();
+        if !prefix.is_empty() {
+          saw_marker = true;
+          cur.push(prefix);
+          segments.push(cur.join("\n").trim().to_string());
+          cur = Vec::new();
+          handled = true;
+          break;
+        }
+      }
+      if let Some(suffix) = trimmed.strip_prefix(marker) {
+        let suffix = suffix.trim_start();
+        if !suffix.is_empty() {
+          saw_marker = true;
+          segments.push(cur.join("\n").trim().to_string());
+          cur = vec![suffix];
+          handled = true;
+          break;
+        }
+      }
+    }
+    if handled {
+      continue;
+    }
     cur.push(line);
   }
   if !saw_marker {
@@ -1233,6 +1265,12 @@ mod tests {
     assert_eq!(split_marker_bubbles("[[气泡]]\n只有一段"), None);
     assert_eq!(strip_marker_bubbles("[[气泡]]\n只有一段"), "只有一段");
     assert_eq!(strip_marker_bubbles("一\n[[气泡]]\n二"), "一\n\n二");
+    // 行尾/行首标记（汇总模型常见写法）同样拆，标记不露出。
+    assert_eq!(
+      split_marker_bubbles("Blue [[气泡]]\nRed [[气泡]]\nGreen"),
+      Some(vec!["Blue".into(), "Red".into(), "Green".into()])
+    );
+    assert_eq!(strip_marker_bubbles("Blue [[气泡]]"), "Blue");
     assert_eq!(split_marker_bubbles("~~~\n[[气泡]]\n~~~\n正文"), None);
     assert_eq!(split_marker_bubbles("````\n```\n[[气泡]]\n````\n正文"), None);
     assert_eq!(split_marker_bubbles(""), None);

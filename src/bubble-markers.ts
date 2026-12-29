@@ -27,6 +27,24 @@ if (m[1][0] === "`" && m[2].includes("`")) return null;
 return { ch: m[1][0], len: m[1].length, info: m[2].trim()};
 }
 
+
+// 行尾/行首标记（"Blue [[气泡]]"）同样分段，与后端同口径；
+// 句中提及不动。返回 [标记前正文|null, 标记后正文|null]。
+function edgeMarker(line: string): [string | null, string | null] | null {
+const trimmed = line.trim();
+for (const marker of BUBBLE_MARKER_LINES) {
+if (trimmed.endsWith(marker)) {
+const prefix = trimmed.slice(0, -marker.length).trimEnd();
+if (prefix) return [prefix, null];
+}
+if (trimmed.startsWith(marker)) {
+const suffix = trimmed.slice(marker.length).trimStart();
+if (suffix) return [null, suffix];
+}
+}
+return null;
+}
+
 // 逐行扫描，返回去掉标记行后的段落数组（段内原文保留）。
 // 无标记返回 null；有标记但只剩一段非空也返回该一段数组
 // （调用方决定拆气泡还是只剥标记，单段标记同样不露）。
@@ -52,6 +70,13 @@ continue;
 if (isBubbleMarkerLine(line)) {
 sawMarker = true;
 segments.push([]);
+continue;
+}
+const edge = edgeMarker(line);
+if (edge) {
+sawMarker = true;
+if (edge[0]) segments[segments.length - 1].push(edge[0]);
+segments.push(edge[1] ? [edge[1]] : []);
 continue;
 }
 segments[segments.length - 1].push(line);
@@ -96,6 +121,13 @@ export function splitBubblesStreaming(text: string): string[] | null {
     if (isBubbleMarkerLine(line)) {
       sawMarker = true;
       segments.push([]);
+      continue;
+    }
+    const edge = edgeMarker(line);
+    if (edge) {
+      sawMarker = true;
+      if (edge[0]) segments[segments.length - 1].push(edge[0]);
+      segments.push(edge[1] ? [edge[1]] : []);
       continue;
     }
     segments[segments.length - 1].push(line);

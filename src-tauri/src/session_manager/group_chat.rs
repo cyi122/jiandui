@@ -2246,6 +2246,16 @@ impl SessionManager {
       };
       let completed = Self::completed_group_reply_text(group, message);
       let result = match completed {
+        // 终局失败必须显式报失败：此前无完成文本的 Error 落进
+        // allow_pending 分支被写成「尚未回复」，汇总便称全员完成
+        // （6X 小豆失败实机复现）。
+        _ if matches!(
+          message.status,
+          GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+        ) => Err(format!(
+          "执行失败：{}",
+          message.error.clone().unwrap_or_else(|| "成员回复失败".to_string())
+        )),
         Some(text) if message.status == GroupReplyStatus::Done => Ok(text),
         Some(_) => Err(message
           .error

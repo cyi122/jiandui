@@ -460,7 +460,7 @@ continue;
 let supplement_id = format!("commander-supplement-{synth_msg_id}");
 let late_names: Vec<String> = late.iter().map(|(_, n, _)| n.clone()).collect();
 let mut instruction = format!(
-"[补充总结] 你上一轮汇总时以下成员尚未回复，现已全部答完（{}）。请结合原问题与你上一轮结论，只给补充结论：这些回复改变或补强了什么、最终结论是否调整；不要重复整轮汇总，不要再派单。\n\n原问题：{}",
+"[补充总结] 你上一轮汇总时以下成员尚未回复，现已全部终局（{}，含失败成员，失败的必须标注、不得称全部完成）。请结合原问题与你上一轮结论，只给补充结论：这些回复改变或补强了什么、最终结论是否调整；不要重复整轮汇总，不要再派单。\n\n原问题：{}",
 late_names.join("、"),
 raw_user_content.trim().chars().take(1000).collect::<String>()
 );
