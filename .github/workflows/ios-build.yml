@@ -10,9 +10,8 @@ jobs:
   ios:
     name: iOS (Unsigned IPA)
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
       IPHONEOS_DEPLOYMENT_TARGET: "16.0"
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
@@ -73,10 +72,35 @@ jobs:
           workspaces: ./src-tauri -> target
           key: ios-xcode16.4-v1
       - name: Ensure iOS CLI dependencies
+        shell: bash
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
+          set -euo pipefail
+          if command -v pod >/dev/null 2>&1; then
+            echo "Using preinstalled CocoaPods: $(command -v pod)"
+          else
+            echo "CocoaPods not found; installing via gem"
+            gem install cocoapods --no-document
+            GEM_BIN="$(ruby -e 'puts Gem.bindir' 2>/dev/null || true)"
+            if [ -n "$GEM_BIN" ] && [ -d "$GEM_BIN" ]; then
+              echo "$GEM_BIN" >> "$GITHUB_PATH"
+              export PATH="$GEM_BIN:$PATH"
+            fi
+            USER_GEM_BIN="$(ruby -e 'puts File.join(Gem.user_dir, "bin")' 2>/dev/null || true)"
+            if [ -n "$USER_GEM_BIN" ] && [ -d "$USER_GEM_BIN" ]; then
+              echo "$USER_GEM_BIN" >> "$GITHUB_PATH"
+              export PATH="$USER_GEM_BIN:$PATH"
+            fi
+          fi
+          pod --version
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          mkdir -p "$RUNNER_TEMP/xcodegen-dist"
+          unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          XCODEGEN_BIN="$(find "$RUNNER_TEMP/xcodegen-dist" -type f -path '*/bin/xcodegen' | head -n 1)"
+          test -n "$XCODEGEN_BIN"
+          chmod +x "$XCODEGEN_BIN"
+          echo "$(dirname "$XCODEGEN_BIN")" >> "$GITHUB_PATH"
+          export PATH="$(dirname "$XCODEGEN_BIN"):$PATH"
+          xcodegen --version
       - run: npm ci
       - name: Build unsigned iOS IPA
         run: bash scripts/build-ios-ipa.sh
