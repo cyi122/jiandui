@@ -14950,3 +14950,18 @@ body.wx-col-resizing * {
 .isolation-box { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border, rgba(128,128,128,.25)); border-radius: 12px; display: flex; flex-direction: column; gap: 8px; }
 .isolation-advanced { margin-top: 10px; }
 .isolation-advanced > summary { cursor: pointer; font-size: 13px; opacity: .75; padding: 6px 0; }
+
+/* 主界面搜索栏：默认收起，下拉列表才露出（高度+透明度过渡，不占布局） */
+.mobile-search-reveal {
+  flex-shrink: 0;
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition: max-height .28s ease, opacity .22s ease;
+}
+.mobile-search-reveal.is-revealed {
+  max-height: 64px;
+  opacity: 1;
+  pointer-events: auto;
+}

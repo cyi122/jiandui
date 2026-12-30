@@ -46,6 +46,11 @@ import {
 } from "./markdown";
 import { humanReleaseNotes } from "./update-notes";
 import { accountIsolationStatus, planIsolationAssignments } from "./proxy-isolation";
+import {
+  dynamicChatFilterProviderIds,
+  pruneChatFilterPrefs,
+  resolveDynamicChatFilter,
+} from "./chat-filter-pills";
 
 // 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
 // 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
@@ -2336,6 +2341,7 @@ const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="no
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
+const ICON_LOCK = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -2810,6 +2816,8 @@ let mobileTab: MobileTab = "messages";
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
 let mobileMessagesQuery = "";
+// 主界面搜索栏默认隐藏，下拉列表才露出（iOS 信息式）；有关键词时常显。
+let mobileMessagesSearchRevealed = false;
 let mobileGroupToolsOpen = false;
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
@@ -4565,11 +4573,16 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
     if (arr) arr.push(acc);
     else byProvider.set(acc.providerId, [acc]);
   }
+  // 动态识别：只显示用户实际添加过账号的平台，没添加的不占栏，
+  // 某平台账号删光后该分类自动消失（偏好/选中在 buildAll 里同步清理）。
+  const dynamicProviderIds = new Set(
+    dynamicChatFilterProviderIds(state.providers, state.accounts, (id) =>
+      isUnsupportedProviderId(id, state)
+    )
+  );
   for (const prov of state.providers) {
-    if (!prov.enabled) continue;
-    if (isUnsupportedProvider(prov)) continue;
+    if (!dynamicProviderIds.has(prov.id)) continue;
     const accs = byProvider.get(prov.id) ?? [];
-    if (prov.isCustom && accs.length === 0) continue;
     pills.push({
       id: prov.id,
       label: localizeProviderShortName(prov),
@@ -4598,6 +4611,20 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
 
 function buildAllChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] {
   const defaults = buildDefaultChatPlatformFilterPills(state);
+  // 删除同步：分类不存在后，排序/隐藏偏好与当前选中一并清理，
+  // 避免删掉又重新添加时被旧隐藏偏好挡住、或停在已消失的分类上。
+  const validIds = new Set(defaults.map((p) => p.id));
+  const prunedPrefs = pruneChatFilterPrefs(chatFilterPrefs, validIds);
+  if (
+    prunedPrefs.order.length !== chatFilterPrefs.order.length ||
+    prunedPrefs.hidden.length !== chatFilterPrefs.hidden.length
+  ) {
+    saveChatFilterPrefs(prunedPrefs);
+  }
+  const resolvedFilter = resolveDynamicChatFilter(chatPlatformFilter, validIds);
+  if (resolvedFilter !== chatPlatformFilter) {
+    setChatPlatformFilter(resolvedFilter);
+  }
   if (chatFilterPrefs.order.length === 0) return defaults;
   const allPill = defaults[0];
   const rest = defaults.slice(1);
@@ -11238,7 +11265,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="fleet-empty-title">${q ? t("未找到匹配的对话或聊天记录") : t("还没有 AI 成员")}</div>
           <div class="fleet-empty-desc">${q ? t("换个关键词试试") : t("添加第一个 AI，网页登录的和 API 的都能进同一个群")}</div>
           <div class="im-empty-actions">
-            ${q ? `<button id="mobile-goto-contacts-btn" class="btn" type="button">${tHtml("前往联系人")}</button>` : `<button class="btn primary fleet-empty-add-btn" data-open-quick-menu="1" type="button">${tHtml("添加第一个 AI")}</button>`}
+            ${q ? `<button id="mobile-goto-contacts-btn" class="btn" type="button">${tHtml("前往队员")}</button>` : `<button class="btn primary fleet-empty-add-btn" data-open-quick-menu="1" type="button">${tHtml("添加第一个 AI")}</button>`}
             <button id="create-group-btn" class="btn" type="button">${tHtml("+ 发起群聊")}</button>
           </div>
         </div>
@@ -11256,10 +11283,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       </div>
       ${renderMobileQuickMenu(state)}
     </div>
-    <div class="mobile-search-bar wx-mob-search-bar">
-      <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
-      ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
+    <div class="mobile-search-reveal ${mobileMessagesSearchRevealed || mobileMessagesQuery ? "is-revealed" : ""}">
+      <div class="mobile-search-bar wx-mob-search-bar">
+        <span class="mobile-search-icon">${ICON_SEARCH}</span>
+        <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" ${mobileMessagesSearchRevealed || mobileMessagesQuery ? "" : 'tabindex="-1"'} />
+        ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
+      </div>
     </div>
     ${renderChatPlatformFilterBar(state, "mobile")}
     ${conflictsHtml}
@@ -11459,7 +11488,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 
   return `
     <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("联系人")}</div>
+      <div class="mobile-im-title">${tHtml("队员")}</div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
@@ -11589,20 +11618,12 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="open-api-vault-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_BRAIN}</span>
+            <span class="me-cell-icon">${ICON_LOCK}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("API 保险箱")}</span>
               <span class="me-cell-sub">${tHtml("所有 API Key 一处查看复制 · 纯本地")}</span>
             </span>
             <span class="me-cell-val">${loadApiVault().length}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="create-group-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_GROUP}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
-              <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / A2A 接力")}</span>
-            </span>
             <span class="me-cell-arrow">›</span>
           </button>
           ${
@@ -14667,7 +14688,7 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
             </button>
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
-              <span class="mobile-nav-label">${tHtml("联系人")}</span>
+              <span class="mobile-nav-label">${tHtml("队员")}</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
@@ -15550,13 +15571,55 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
   mobileMsgSearchInput?.addEventListener("input", () => {
     mobileMessagesQuery = mobileMsgSearchInput.value;
+    mobileMessagesSearchRevealed = true;
     rerenderPreservingScroll();
   });
 
   document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
     mobileMessagesQuery = "";
+    mobileMessagesSearchRevealed = false;
     rerenderPreservingScroll();
   });
+
+  // 下拉露出搜索栏：列表在顶部继续下拉（触摸位移 / iOS 回弹负 scrollTop / 滚轮上滚）
+  // 才展开，不自动聚焦（不弹键盘）；空关键词时上滑列表自动收起。
+  // 直接切 class 不重渲染，避免打断手势与滚动位置；状态变量保证重渲染后不丢。
+  if (mobileMsgSearchInput && mobileTab === "messages") {
+    const revealEl = document.querySelector<HTMLElement>(".mobile-search-reveal");
+    const scrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
+    const revealSearch = () => {
+      if (mobileMessagesSearchRevealed) return;
+      mobileMessagesSearchRevealed = true;
+      revealEl?.classList.add("is-revealed");
+      mobileMsgSearchInput.removeAttribute("tabindex");
+    };
+    const hideSearch = () => {
+      if (!mobileMessagesSearchRevealed || mobileMessagesQuery) return;
+      if (document.activeElement === mobileMsgSearchInput) return;
+      mobileMessagesSearchRevealed = false;
+      revealEl?.classList.remove("is-revealed");
+      mobileMsgSearchInput.setAttribute("tabindex", "-1");
+    };
+    if (scrollEl) {
+      let touchStartY: number | null = null;
+      scrollEl.addEventListener("touchstart", (ev) => {
+        touchStartY = ev.touches[0]?.clientY ?? null;
+      }, { passive: true });
+      scrollEl.addEventListener("touchmove", (ev) => {
+        if (touchStartY === null) return;
+        const dy = (ev.touches[0]?.clientY ?? touchStartY) - touchStartY;
+        if (scrollEl.scrollTop <= 0 && dy > 56) revealSearch();
+      }, { passive: true });
+      scrollEl.addEventListener("touchend", () => { touchStartY = null; }, { passive: true });
+      scrollEl.addEventListener("wheel", (ev) => {
+        if (scrollEl.scrollTop <= 0 && ev.deltaY < -30) revealSearch();
+      }, { passive: true });
+      scrollEl.addEventListener("scroll", () => {
+        if (scrollEl.scrollTop < -48) revealSearch();
+        else if (scrollEl.scrollTop > 90) hideSearch();
+      }, { passive: true });
+    }
+  }
 
   const mobileSearchInput = document.querySelector<HTMLInputElement>("#mobile-contact-search");
   mobileSearchInput?.addEventListener("input", () => {
@@ -23942,6 +24005,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       pendingScrollMessageId = msgId;
       desktopSearchQuery = "";
       mobileMessagesQuery = "";
+      mobileMessagesSearchRevealed = false;
       clearUnreadForTarget(unreadKeyForGroup(gid));
       if (isMobilePlatform(state.platform)) {
         viewMode = "groups";
@@ -23960,6 +24024,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       pendingScrollMessageId = msgId;
       desktopSearchQuery = "";
       mobileMessagesQuery = "";
+      mobileMessagesSearchRevealed = false;
       clearUnreadForTarget(unreadKeyForAccount(pid, uuid));
       directTopicsOpen = false;
       if (topicId) {
@@ -25959,6 +26024,7 @@ function bindImChannelEvents(): void {
       }
       if (mobileMessagesQuery.trim().length > 0) {
         mobileMessagesQuery = "";
+        mobileMessagesSearchRevealed = false;
         render();
         return true;
       }
