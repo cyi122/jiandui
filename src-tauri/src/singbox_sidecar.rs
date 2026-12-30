@@ -1245,6 +1245,44 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
   Ok(nodes)
 }
 
+/// Subscription URLs carry the account token in the query string, and
+/// reqwest/curl error messages embed the full URL. Strip any URL before an
+/// error reaches the UI or logs.
+fn redact_subscription_error(msg: &str) -> String {
+  let mut out = String::with_capacity(msg.len());
+  let bytes = msg.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    let rest = &msg[i..];
+    let scheme_end = rest.find("://");
+    let is_url_start = scheme_end.is_some_and(|end| {
+      end > 0
+        && end <= 32
+        && rest[..end]
+          .chars()
+          .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && (i == 0 || !msg[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    if is_url_start {
+      let end = scheme_end.unwrap();
+      out.push_str(&rest[..end]);
+      out.push_str("://[已隐藏]");
+      let mut j = i + end + 3;
+      while j < bytes.len()
+        && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']' | b'>')
+      {
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    let ch_len = rest.chars().next().map_or(1, |c| c.len_utf8());
+    out.push_str(&rest[..ch_len]);
+    i += ch_len;
+  }
+  out
+}
+
 fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
   let mut parts = vec![err.to_string()];
   let mut cur = err.source();
@@ -1255,7 +1293,7 @@ fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     }
     cur = src.source();
   }
-  parts.join(": ")
+  redact_subscription_error(&parts.join(": "))
 }
 
 async fn send_subscription_get(
@@ -1363,15 +1401,15 @@ async fn fetch_via_system_curl(url: &str, user_agent: &str) -> Result<Vec<Subscr
     cmd.output()
   })
   .await
-  .map_err(|e| format!("curl 调用失败: {e}"))?
-  .map_err(|e| format!("执行 curl 失败: {e}"))?;
+  .map_err(|e| format!("curl 调用失败: {}", redact_subscription_error(&e.to_string())))?
+  .map_err(|e| format!("执行 curl 失败: {}", redact_subscription_error(&e.to_string())))?;
 
   if !out.status.success() && out.stdout.is_empty() {
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     return Err(if err.is_empty() {
       format!("curl 请求失败 ({})", out.status)
     } else {
-      format!("curl 请求失败: {err}")
+      format!("curl 请求失败: {}", redact_subscription_error(&err))
     });
   }
   let body = String::from_utf8_lossy(&out.stdout);
@@ -3019,6 +3057,18 @@ pub async fn probe_chained_proxy_temp(
 #[cfg(all(test, desktop))]
 mod tests {
   use super::*;
+
+  #[test]
+  fn redact_subscription_error_hides_url_and_token() {
+    let msg = "error sending request for url (https://sub.example.com/api?token=SECRET123&x=1): connection reset; also vless://uuid@host:443?security=tls failed";
+    let out = redact_subscription_error(msg);
+    assert!(!out.contains("SECRET123"), "{out}");
+    assert!(!out.contains("sub.example.com"), "{out}");
+    assert!(!out.contains("uuid@host"), "{out}");
+    assert!(out.contains("https://[已隐藏]"), "{out}");
+    assert!(out.contains("connection reset"), "{out}");
+    assert_eq!(redact_subscription_error("拉取订阅超时"), "拉取订阅超时");
+  }
 
   #[test]
   fn parse_clash_yaml_supports_all_major_protocols() {

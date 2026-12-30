@@ -16,6 +16,7 @@
     "allow-fetch-subscription-nodes",
     "allow-check-accounts-proxy-health",
     "allow-save-proxy-pool",
+    "allow-assign-isolation-nodes",
     "allow-rotate-account-proxy-session",
     "allow-delete-proxy-pool",
     "allow-test-proxy-pool",
