@@ -1195,6 +1195,20 @@ async fn save_proxy_pool(
 }
 
 #[tauri::command]
+async fn assign_isolation_nodes(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: String,
+  account_keys: Vec<AccountKey>,
+) -> Result<session_manager::IsolationAssignResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以分配隔离节点".to_string());
+  }
+  mgr.assign_isolation_nodes(&app, &pool_id, &account_keys).await
+}
+
+#[tauri::command]
 async fn rotate_account_proxy_session(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3202,6 +3216,7 @@ pub fn run() {
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,
+      assign_isolation_nodes,
       rotate_account_proxy_session,
       delete_proxy_pool,
       test_proxy_pool,

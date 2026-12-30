@@ -79,11 +79,11 @@ impl SessionManager {
     } else {
       (trimmed.to_string(), false)
     };
-    let clean_pool_id = raw_proxy_pool_id
+    let mut clean_pool_id = raw_proxy_pool_id
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .map(ToString::to_string);
-    let clean_pool_node_id = if clean_pool_id.is_some() {
+    let mut clean_pool_node_id = if clean_pool_id.is_some() {
       raw_proxy_pool_node_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -100,7 +100,7 @@ impl SessionManager {
     let effective_via_relay = clean_pool_id.is_none()
       && proxy_url.is_some()
       && proxy_via_relay.unwrap_or(false);
-    let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
+    let mut timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
@@ -133,7 +133,7 @@ impl SessionManager {
     };
     let _ = spec_enabled_check;
 
-    let (created_key, profile_dir) = {
+    let (created_key, profile_dir, auto_isolation_notice) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再新增账号".to_string());
@@ -157,6 +157,58 @@ impl SessionManager {
       if let Some(ref pid) = clean_pool_id {
         if !locked.store.proxy_pools.iter().any(|p| &p.id == pid) {
           return Err("所选代理池不存在".to_string());
+        }
+      }
+
+      // IP isolation: a new Muse account with no proxy chosen automatically
+      // takes an unoccupied pool node, so it never silently shares an exit
+      // or goes direct while a pool exists. If every node is taken it binds
+      // the first pool unpinned (still proxied, may collide) and says so.
+      let mut auto_isolation_notice: Option<String> = None;
+      if provider_id.is_muse() && clean_pool_id.is_none() && proxy_url.is_none() {
+        let mut assigned = false;
+        for pool in locked.store.proxy_pools.clone() {
+          let occupied: HashSet<&str> = locked
+            .store
+            .accounts
+            .iter()
+            .filter(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+            .filter_map(|a| a.proxy_pool_node_id.as_deref())
+            .collect();
+          if let Some((node_id, node_name)) = Self::pool_isolation_nodes(&pool)
+            .into_iter()
+            .find(|(id, _)| !occupied.contains(id.as_str()))
+          {
+            clean_pool_id = Some(pool.id.clone());
+            clean_pool_node_id = Some(node_id);
+            if timezone.is_none() {
+              timezone = pool.timezone.clone();
+            }
+            auto_isolation_notice = Some(format!(
+              "已自动隔离：出口节点「{node_name}」（池「{}」）",
+              pool.name
+            ));
+            assigned = true;
+            break;
+          }
+        }
+        if !assigned {
+          if let Some(pool) = locked
+            .store
+            .proxy_pools
+            .iter()
+            .find(|pool| !Self::pool_isolation_nodes(pool).is_empty())
+            .cloned()
+          {
+            clean_pool_id = Some(pool.id.clone());
+            if timezone.is_none() {
+              timezone = pool.timezone.clone();
+            }
+            auto_isolation_notice = Some(format!(
+              "隔离节点已占满：已绑池「{}」自动选节点，可能与其它账号共用出口，请再加节点后一键隔离",
+              pool.name
+            ));
+          }
         }
       }
 
@@ -202,7 +254,7 @@ impl SessionManager {
       self.mark_store_dirty();
       locked.selected_provider_id = provider_id.clone();
       let dir = locked.app_data_dir.join("profiles").join(&uuid);
-      (AccountKey { provider_id, uuid }, dir)
+      (AccountKey { provider_id, uuid }, dir, auto_isolation_notice)
     };
 
     if effective_via_relay {
@@ -248,14 +300,27 @@ impl SessionManager {
       let _ = self.switch_account_internal(app, created_key, false, false).await?;
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
+        locked.notice = Some(match &auto_isolation_notice {
+          Some(extra) => format!("已通过 Cookie 添加一个账号 · {extra}"),
+          None => "已通过 Cookie 添加一个账号".to_string(),
+        });
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
       return Ok(snap);
     }
 
-    self.switch_account_internal(app, created_key, false, false).await
+    let mut snap = self
+      .switch_account_internal(app, created_key, false, false)
+      .await?;
+    if let Some(notice) = auto_isolation_notice {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(notice);
+      snap = Self::snapshot_from_locked(&locked);
+      drop(locked);
+      self.emit_snapshot(app, &snap);
+    }
+    Ok(snap)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -835,6 +900,241 @@ impl SessionManager {
     #[cfg(mobile)]
     let _ = resolved_id;
     Ok(snap)
+  }
+
+  /// Nodes usable for per-account IP isolation, in pool order.
+  /// Manual proxies are identified as `manual:<raw>` (same id the route
+  /// resolver uses); subscription nodes keep their node id.
+  pub(crate) fn pool_isolation_nodes(pool: &ProxyPool) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in &pool.proxies {
+      let proxy = raw.trim();
+      if proxy.is_empty() {
+        continue;
+      }
+      let id = format!("manual:{proxy}");
+      if seen.insert(id.clone()) {
+        out.push((id, proxy.to_string()));
+      }
+    }
+    for node in pool.subscription_nodes.iter().filter(|n| n.enabled) {
+      if seen.insert(node.id.clone()) {
+        out.push((node.id.clone(), node.name.clone()));
+      }
+    }
+    out
+  }
+
+  /// Greedy isolation plan, mirroring src/proxy-isolation.ts: keep a valid
+  /// existing pin in this pool (first owner wins a duplicate), never steal a
+  /// node pinned by an account outside the target set, then hand remaining
+  /// targets the first unoccupied nodes. Returns (assignments, unassigned
+  /// aliases, node count, duplicate pins fixed).
+  pub(crate) fn plan_isolation_assignments(
+    accounts: &[AccountRecord],
+    pool: &ProxyPool,
+    targets: &[AccountKey],
+  ) -> (Vec<IsolationAssignment>, Vec<String>, usize, usize) {
+    let nodes = Self::pool_isolation_nodes(pool);
+    let node_name: HashMap<&str, &str> = nodes
+      .iter()
+      .map(|(id, name)| (id.as_str(), name.as_str()))
+      .collect();
+    let target_set: HashSet<(&str, &str)> = targets
+      .iter()
+      .map(|k| (k.provider_id.as_str(), k.uuid.as_str()))
+      .collect();
+    let mut occupied: HashSet<String> = HashSet::new();
+    for acc in accounts {
+      if target_set.contains(&(acc.provider_id.as_str(), acc.uuid.as_str())) {
+        continue;
+      }
+      if acc.proxy_pool_id.as_deref() == Some(pool.id.as_str()) {
+        if let Some(pin) = acc.proxy_pool_node_id.as_deref() {
+          if node_name.contains_key(pin) {
+            occupied.insert(pin.to_string());
+          }
+        }
+      }
+    }
+    let mut assignments: Vec<IsolationAssignment> = Vec::new();
+    let mut pending: Vec<&AccountRecord> = Vec::new();
+    let mut duplicate_pins_fixed = 0usize;
+    for key in targets {
+      let Some(acc) = accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        continue;
+      };
+      let pin = if acc.proxy_pool_id.as_deref() == Some(pool.id.as_str()) {
+        acc.proxy_pool_node_id.as_deref().unwrap_or_default()
+      } else {
+        ""
+      };
+      if !pin.is_empty() && node_name.contains_key(pin) && !occupied.contains(pin) {
+        occupied.insert(pin.to_string());
+        assignments.push(IsolationAssignment {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+          alias: acc.alias.clone(),
+          node_id: pin.to_string(),
+          node_name: node_name[pin].to_string(),
+          kept_existing_pin: true,
+        });
+      } else {
+        if !pin.is_empty() && node_name.contains_key(pin) && occupied.contains(pin) {
+          duplicate_pins_fixed += 1;
+        }
+        pending.push(acc);
+      }
+    }
+    let free: Vec<&(String, String)> = nodes
+      .iter()
+      .filter(|(id, _)| !occupied.contains(id))
+      .collect();
+    let mut unassigned = Vec::new();
+    for (i, acc) in pending.iter().enumerate() {
+      match free.get(i) {
+        Some((node_id, name)) => assignments.push(IsolationAssignment {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+          alias: acc.alias.clone(),
+          node_id: node_id.clone(),
+          node_name: name.clone(),
+          kept_existing_pin: false,
+        }),
+        None => unassigned.push(acc.alias.clone()),
+      }
+    }
+    let order: HashMap<(&str, &str), usize> = targets
+      .iter()
+      .enumerate()
+      .map(|(i, k)| ((k.provider_id.as_str(), k.uuid.as_str()), i))
+      .collect();
+    assignments.sort_by_key(|a| {
+      order
+        .get(&(a.provider_id.as_str(), a.uuid.as_str()))
+        .copied()
+        .unwrap_or(usize::MAX)
+    });
+    (assignments, unassigned, nodes.len(), duplicate_pins_fixed)
+  }
+
+  /// One-click IP isolation: pin every target account to a distinct node of
+  /// the pool. Accounts that cannot get a node (pool too small) are left
+  /// untouched and reported, never silently bound unpinned or direct.
+  pub async fn assign_isolation_nodes(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_pool_id: &str,
+    account_keys: &[AccountKey],
+  ) -> Result<IsolationAssignResult, String> {
+    let pool_id = raw_pool_id.trim();
+    if pool_id.is_empty() {
+      return Err("请先选择代理池".to_string());
+    }
+    if account_keys.is_empty() {
+      return Err("请先勾选要隔离的账号".to_string());
+    }
+    let (result, pool_id_owned) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("请先处理 UUID 归属冲突后再分配隔离节点".to_string());
+      }
+      let pool = locked
+        .store
+        .proxy_pools
+        .iter()
+        .find(|p| p.id == pool_id)
+        .cloned()
+        .ok_or_else(|| "所选代理池不存在".to_string())?;
+      for key in account_keys {
+        if !locked
+          .store
+          .accounts
+          .iter()
+          .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          return Err("勾选的账号已不存在，请刷新后重试".to_string());
+        }
+      }
+      let (assignments, unassigned, node_count, duplicate_pins_fixed) =
+        Self::plan_isolation_assignments(&locked.store.accounts, &pool, account_keys);
+      if node_count == 0 {
+        return Err("该代理池还没有可用节点，请先保存订阅节点或手动代理".to_string());
+      }
+      let previous_accounts = locked.store.accounts.clone();
+      let mut changed_keys: Vec<AccountKey> = Vec::new();
+      for item in &assignments {
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == item.provider_id && a.uuid == item.uuid)
+        {
+          let changed = acc.proxy_pool_id.as_deref() != Some(pool.id.as_str())
+            || acc.proxy_pool_node_id.as_deref() != Some(item.node_id.as_str())
+            || acc.proxy_url.is_some();
+          acc.proxy_pool_id = Some(pool.id.clone());
+          acc.proxy_pool_node_id = Some(item.node_id.clone());
+          acc.proxy_url = None;
+          acc.proxy_via_relay = false;
+          if acc.timezone.is_none() {
+            acc.timezone = pool.timezone.clone();
+          }
+          if changed {
+            changed_keys.push(AccountKey {
+              provider_id: item.provider_id.clone(),
+              uuid: item.uuid.clone(),
+            });
+          }
+        }
+      }
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.accounts = previous_accounts;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      #[cfg(desktop)]
+      for key in &changed_keys {
+        locked.prewarm_failed.remove(key);
+        if let Some(entry) = locked.warm_pool.remove(key) {
+          Self::close_warm_entry(app, entry);
+        }
+      }
+      #[cfg(not(desktop))]
+      let _ = app;
+      let shortage = unassigned.len();
+      locked.notice = Some(if shortage == 0 {
+        format!("已为 {} 个账号分配独立出口节点", assignments.len())
+      } else {
+        format!(
+          "已隔离 {} 个账号，还差 {} 个节点未分配",
+          assignments.len(),
+          shortage
+        )
+      });
+      let snapshot = Self::snapshot_from_locked(&locked);
+      (
+        IsolationAssignResult {
+          snapshot,
+          assignments,
+          unassigned_aliases: unassigned,
+          shortage,
+          node_count,
+          duplicate_pins_fixed,
+        },
+        pool.id.clone(),
+      )
+    };
+    let _ = self.sync_singbox_runtime(app).await;
+    {
+      let locked = self.inner.lock().await;
+      Self::sync_bound_pool_routes(&locked.store, &pool_id_owned);
+    }
+    Ok(result)
   }
 
   pub async fn rotate_account_proxy_session(

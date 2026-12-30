@@ -181,6 +181,28 @@ pub struct AccountProxyHealthResult {
   pub route_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolationAssignment {
+  pub provider_id: ProviderId,
+  pub uuid: String,
+  pub alias: String,
+  pub node_id: String,
+  pub node_name: String,
+  pub kept_existing_pin: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolationAssignResult {
+  pub snapshot: ManagerSnapshot,
+  pub assignments: Vec<IsolationAssignment>,
+  pub unassigned_aliases: Vec<String>,
+  pub shortage: usize,
+  pub node_count: usize,
+  pub duplicate_pins_fixed: usize,
+}
+
 #[cfg(desktop)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

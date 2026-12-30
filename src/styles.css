@@ -14945,3 +14945,8 @@ body.wx-col-resizing * {
   border: 1px dashed var(--border);
   border-radius: 10px;
 }
+
+/* 多账号 IP 隔离 */
+.isolation-box { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border, rgba(128,128,128,.25)); border-radius: 12px; display: flex; flex-direction: column; gap: 8px; }
+.isolation-advanced { margin-top: 10px; }
+.isolation-advanced > summary { cursor: pointer; font-size: 13px; opacity: .75; padding: 6px 0; }

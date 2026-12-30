@@ -2729,3 +2729,76 @@
     );
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  fn make_test_pool() -> ProxyPool {
+    ProxyPool {
+      id: "pool1".to_string(),
+      name: "隔离池".to_string(),
+      proxies: vec![
+        "socks5://127.0.0.1:1001".to_string(),
+        "socks5://127.0.0.1:1002".to_string(),
+      ],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: vec![SubscriptionNode {
+        id: "sub-a".to_string(),
+        name: "东京 A".to_string(),
+        protocol: "vless".to_string(),
+        server: "example.com".to_string(),
+        port: 443,
+        outbound: serde_json::json!({}),
+        enabled: true,
+      }],
+      subscription_updated_at_ms: None,
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 0,
+    }
+  }
+
+  #[test]
+  fn isolation_plan_assigns_distinct_nodes_and_reports_shortage() {
+    let pool = make_test_pool();
+    let accounts: Vec<AccountRecord> = (0..4)
+      .map(|i| make_test_account(ProviderId::muse(), &format!("u{i}"), &format!("账号{i}")))
+      .collect();
+    let targets: Vec<AccountKey> = accounts
+      .iter()
+      .map(|a| AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() })
+      .collect();
+    let (assignments, unassigned, node_count, dup) =
+      SessionManager::plan_isolation_assignments(&accounts, &pool, &targets);
+    assert_eq!(node_count, 3);
+    assert_eq!(assignments.len(), 3);
+    assert_eq!(unassigned, vec!["账号3".to_string()]);
+    assert_eq!(dup, 0);
+    let nodes: HashSet<&str> = assignments.iter().map(|a| a.node_id.as_str()).collect();
+    assert_eq!(nodes.len(), 3, "每个账号必须占不同节点");
+  }
+
+  #[test]
+  fn isolation_plan_keeps_pin_fixes_duplicate_and_never_steals() {
+    let pool = make_test_pool();
+    let mut a = make_test_account(ProviderId::muse(), "ua", "甲");
+    a.proxy_pool_id = Some("pool1".to_string());
+    a.proxy_pool_node_id = Some("sub-a".to_string());
+    let mut b = make_test_account(ProviderId::muse(), "ub", "乙");
+    b.proxy_pool_id = Some("pool1".to_string());
+    b.proxy_pool_node_id = Some("sub-a".to_string());
+    let mut outsider = make_test_account(ProviderId::muse(), "uc", "丙");
+    outsider.proxy_pool_id = Some("pool1".to_string());
+    outsider.proxy_pool_node_id = Some("manual:socks5://127.0.0.1:1001".to_string());
+    let accounts = vec![a, b, outsider];
+    let targets = vec![
+      AccountKey { provider_id: ProviderId::muse(), uuid: "ua".to_string() },
+      AccountKey { provider_id: ProviderId::muse(), uuid: "ub".to_string() },
+    ];
+    let (assignments, unassigned, _, dup) =
+      SessionManager::plan_isolation_assignments(&accounts, &pool, &targets);
+    assert!(unassigned.is_empty());
+    assert_eq!(dup, 1);
+    assert_eq!(assignments[0].node_id, "sub-a");
+    assert!(assignments[0].kept_existing_pin);
+    assert_eq!(assignments[1].node_id, "manual:socks5://127.0.0.1:1002");
+  }

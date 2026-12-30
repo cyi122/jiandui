@@ -45,6 +45,7 @@ import {
   renderMarkdownHtml,
 } from "./markdown";
 import { humanReleaseNotes } from "./update-notes";
+import { accountIsolationStatus, planIsolationAssignments } from "./proxy-isolation";
 
 // 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
 // 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
@@ -360,6 +361,10 @@ type ModalMode =
       relaySaving?: boolean;
       relayError?: string;
       relaySavedMsg?: string;
+      isolationBusy?: boolean;
+      isolationMsg?: string;
+      isolationError?: string;
+      isolationResults?: Array<{ alias: string; nodeName: string; exitIp?: string; ok: boolean; message: string }>;
     }
   | {
       kind: "group";
@@ -5015,9 +5020,11 @@ function renderDesktopContactsTab(
                                     ? t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "")
                                     : acc.quotaText ? tBackend(acc.quotaText) : ""
                                   : "";
+                            const isolation = accountIsolationStatus(acc, state.accounts, state.proxyPools ?? []);
                             const subParts = [
                               statusSub,
                               poolRouteText,
+                              isolation.kind === "direct" ? "" : isolation.label,
                               usesNativeDirectStage(acc) ? t("⚡协议") : t("网页"),
                             ].filter(Boolean);
                             return `
@@ -5576,6 +5583,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-section-title">${tHtml("网络与环境隔离")}</div>
         <div class="wx-drawer-card">
           <div class="wx-drawer-kv"><span>${tHtml("代理路由")}</span><strong title="${escapeHtml(drawerProxyText)}">${escapeHtml(drawerProxyText)}</strong></div>
+          ${(() => { const iso = accountIsolationStatus(acc, state.accounts, state.proxyPools ?? []); return `<div class="wx-drawer-kv"><span>${tHtml("IP 隔离")}</span><strong class="${iso.kind === "shared" || iso.kind === "direct" ? "text-warn" : ""}">${escapeHtml(iso.label)}</strong></div>`; })()}
           <div class="wx-drawer-kv"><span>${tHtml("伪装时区")}</span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
         </div>
 
@@ -9747,6 +9755,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${
             isDesktop
               ? `
+                <details class="isolation-advanced"><summary>${tHtml("高级：全局前置线路代理（二级中转）")}</summary>
                 <div class="relay-proxy-card">
                   <div class="relay-proxy-head">
                     <label class="relay-proxy-title-row">
@@ -9803,6 +9812,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ${ppModal.relayError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.relayError))}</div>` : ""}
                   ${ppModal.relaySavedMsg ? `<div class="relay-proxy-status">${escapeHtml(tBackend(ppModal.relaySavedMsg))}</div>` : ""}
                 </div>
+                </details>
               `
               : ""
           }
@@ -9896,6 +9906,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 }
               </div>
               ${ppModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.error))}</div>` : ""}
+              <details class="isolation-advanced"><summary>${tHtml("高级：时区 / TUN / IPv6 / 动态轮换")}</summary>
               <label class="modal-desc" for="pool-timezone-input">${tHtml("联动默认时区（可选）")}</label>
               <input id="pool-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("如 America/Los_Angeles（新绑定账号自动应用）")}" value="${escapeHtml(ppModal.timezoneDraft)}" ${saving ? "disabled" : ""} />
               <div class="preset-chips">
@@ -9915,6 +9926,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <input id="pool-dynamic-rotating-checkbox" type="checkbox" ${ppModal.dynamicRotatingDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("动态轮换模式（按请求/连接自动换 IP，适配住宅动态代理；同代理保活不冲突）")}</span>
               </label>
+              </details>
             </div>
             <div class="proxy-pool-col">
               <div class="pool-label-row">
@@ -9944,7 +9956,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             acc.proxyPoolId && acc.proxyPoolId !== ppModal.poolId
                               ? pools.find((p) => p.id === acc.proxyPoolId)?.name
                               : null;
-                          const badge = otherPool
+                          const isoStatus = accountIsolationStatus(acc, state.accounts, pools);
+                          const badge = isoStatus.kind === "shared"
+                            ? `<span class="pool-acc-tag" style="color:#d92d20">${escapeHtml(isoStatus.label)}</span>`
+                            : otherPool
                             ? `<span class="pool-acc-tag">${tHtml("池:{0}", escapeHtml(otherPool))}</span>`
                             : pinnedName
                               ? `<span class="pool-acc-tag" title="${tHtml("已在账号设置中固定此节点")}">${tHtml("固定:{0}", escapeHtml(pinnedName))}</span>`
@@ -9963,6 +9978,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         .join("")
                 }
               </div>
+              ${(() => {
+                const savedPool = ppModal.poolId ? pools.find((pl) => pl.id === ppModal.poolId) : undefined;
+                if (!savedPool) return `<div class="modal-hint">${tHtml("保存代理池后，可在这里一键给每个账号分配不同出口节点（IP 隔离）。")}</div>`;
+                const plan = planIsolationAssignments(state.accounts, savedPool, ppModal.selectedAccounts);
+                const busyIso = Boolean(ppModal.isolationBusy);
+                const exitIps = (ppModal.isolationResults ?? []).map((r) => r.exitIp).filter(Boolean) as string[];
+                const dupIps = exitIps.filter((ip, i) => exitIps.indexOf(ip) !== i);
+                return `
+                <div class="isolation-box">
+                  <div class="pool-label-row">
+                    <span class="modal-desc">${tHtml("多账号 IP 隔离（每账号一个出口节点）")}</span>
+                    <button id="pool-isolation-btn" class="btn mini-test-btn" type="button" ${busyIso || saving || ppModal.selectedAccounts.length === 0 ? "disabled" : ""}>${busyIso ? t("隔离中...") : t("一键隔离已选账号")}</button>
+                  </div>
+                  <div class="modal-hint">${tHtml("已保存节点 {0} 个 · 已选账号 {1} 个。已固定节点不抢占；节点不够时只分配能分配的，其余明确报差几个，不会静默共用或直连。固定后节点故障不自动切换（隔离优先）。改了节点请先保存再隔离。", plan.nodeCount, ppModal.selectedAccounts.length)}</div>
+                  ${plan.assignments.length ? `<div class="pool-test-list">${plan.assignments.map((a) => `<div class="pool-test-item ok"><span class="pool-test-url">${escapeHtml(a.alias)}</span><span>${escapeHtml(a.nodeName)}${a.keptExistingPin ? t("（保持固定）") : ""}</span></div>`).join("")}</div>` : ""}
+                  ${plan.shortage ? `<div class="update-error-box" role="alert">${tHtml("还差 {0} 个节点：{1} 暂未分配，请再加节点或减少勾选。", plan.shortage, escapeHtml(plan.unassigned.map((u) => u.alias).join("、")))}</div>` : ""}
+                  ${ppModal.isolationError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(ppModal.isolationError))}</div>` : ""}
+                  ${ppModal.isolationMsg ? `<div class="relay-proxy-status">${escapeHtml(ppModal.isolationMsg)}</div>` : ""}
+                  ${ppModal.isolationResults?.length ? `<div class="pool-test-list">${ppModal.isolationResults.map((r) => `<div class="pool-test-item ${r.ok && !(r.exitIp && dupIps.includes(r.exitIp)) ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.alias)} · ${escapeHtml(r.nodeName)}</span><span>${r.exitIp ? escapeHtml(r.exitIp) + (dupIps.includes(r.exitIp) ? t("（与其它账号撞出口！）") : "") : escapeHtml(r.message)}</span></div>`).join("")}</div>` : ""}
+                </div>`;
+              })()}
               <div class="modal-hint">${tHtml(
                 "支持端口区间与 Resin 粘性会话模板：用户名可用 {0}（自动派生为 {1}）、{2}、{3}、{4}。故障时自动切换池内节点，全部不可用时拦截保护不走直连。",
                 "<code>{account}</code>",
@@ -10701,6 +10737,10 @@ function renderAccountRowHtml(
     }
   }
   const shortTimezone = acc.timezone ? (acc.timezone.split("/").pop() ?? acc.timezone) : "";
+  const isoStatus = accountIsolationStatus(acc, state.accounts, state.proxyPools ?? []);
+  const isolationBadgeHtml = supportsProxy && isoStatus.kind !== "direct"
+    ? `<span class="proxy-pill" title="${escapeHtml(isoStatus.label)}" ${isoStatus.kind === "shared" ? 'style="color:#d92d20"' : ""}>${escapeHtml(isoStatus.kind === "isolated" ? t("已隔离") : isoStatus.kind === "shared" ? t("共用出口") : t("池内自动"))}</span>`
+    : "";
   const timezoneBadgeHtml = acc.timezone
     ? `<span class="proxy-pill tz-pill" title="${tHtml("时区：{0}", escapeHtml(acc.timezone))}">${escapeHtml(shortTimezone)}</span>`
     : "";
@@ -10784,6 +10824,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             ${proxyBadgeHtml}
+            ${isolationBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
@@ -19520,6 +19561,74 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
           }
         }
+      }
+    });
+
+    document.querySelector("#pool-isolation-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool" || !cur.poolId || cur.isolationBusy || cur.saving) return;
+      if (cur.selectedAccounts.length === 0) {
+        cur.isolationError = t("请先勾选要隔离的账号");
+        render();
+        return;
+      }
+      cur.isolationBusy = true;
+      cur.isolationError = undefined;
+      cur.isolationMsg = undefined;
+      cur.isolationResults = undefined;
+      render();
+      try {
+        const res = await invoke<{
+          snapshot: ManagerSnapshot;
+          assignments: Array<{ providerId: ProviderId; uuid: string; alias: string; nodeId: string; nodeName: string; keptExistingPin: boolean }>;
+          unassignedAliases: string[];
+          shortage: number;
+          nodeCount: number;
+          duplicatePinsFixed: number;
+        }>("assign_isolation_nodes", {
+          poolId: cur.poolId,
+          accountKeys: cur.selectedAccounts,
+        });
+        snapshot = res.snapshot;
+        if (modal !== cur) return;
+        cur.isolationMsg = res.shortage
+          ? t("已隔离 {0} 个账号，还差 {1} 个节点：{2} 未分配。正在逐个测出口…", res.assignments.length, res.shortage, res.unassignedAliases.join("、"))
+          : t("已隔离 {0} 个账号，正在逐个测出口…", res.assignments.length);
+        render();
+        const results: Array<{ alias: string; nodeName: string; exitIp?: string; ok: boolean; message: string }> = [];
+        for (const a of res.assignments) {
+          try {
+            const test = await invoke<ProxyTestResult>("test_account_proxy", {
+              providerId: a.providerId,
+              proxyUrl: "",
+              accountUuid: a.uuid,
+              proxyPoolId: cur.poolId,
+              proxyPoolNodeId: a.nodeId,
+              proxyViaRelay: false,
+            });
+            results.push({ alias: a.alias, nodeName: a.nodeName, exitIp: test.exitIp, ok: test.ok, message: test.message });
+          } catch (err) {
+            results.push({ alias: a.alias, nodeName: a.nodeName, ok: false, message: String(err) });
+          }
+          if (modal === cur) {
+            cur.isolationResults = [...results];
+            render();
+          }
+        }
+        if (modal === cur) {
+          const ips = results.map((r) => r.exitIp).filter(Boolean) as string[];
+          const dup = ips.some((ip, i) => ips.indexOf(ip) !== i);
+          cur.isolationMsg = dup
+            ? t("警告：有账号出口 IP 相同，节点实际出口撞了，请换节点。")
+            : res.shortage
+              ? t("已隔离 {0} 个账号，出口互不相同；还差 {1} 个节点未分配。", res.assignments.length, res.shortage)
+              : t("隔离完成：{0} 个账号出口互不相同。", res.assignments.length);
+        }
+      } catch (err) {
+        if (modal === cur) cur.isolationError = String(err);
+      } finally {
+        cur.isolationBusy = false;
+        if (modal === cur) render();
       }
     });
 
