@@ -1212,6 +1212,20 @@ class AccountWebActivity : AppCompatActivity() {
         bindSessionSpec(resolvedSpec)
     }
 
+    // Upstream v0.9.19 anti-cross-account fix (adapted): this activity is
+    // singleTop, so switching accounts while it is on top reuses the same
+    // instance via onNewIntent instead of onCreate. Without rebinding here
+    // the reused instance keeps showing the previous account's session.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        AccountSessionCoordinator.attachActivity(this)
+        val latest = AccountSessionCoordinator.currentActiveSpec() ?: return
+        if (currentSpec?.switchSeq != latest.switchSeq || currentSpec?.viewInstanceId != latest.viewInstanceId) {
+            bindSessionSpec(latest)
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.remove("android:viewHierarchyState")

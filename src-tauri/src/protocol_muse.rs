@@ -2577,6 +2577,58 @@ fn is_muse_active_activity(code: &str) -> bool {
   !code.is_empty() && !is_muse_idle_activity(code)
 }
 
+// Upstream v0.9.19 protocol_muse pick: detect prompts that likely trigger
+// Muse video generation (upstream uses it for video-quota auto account
+// switching; fleet has no such switcher yet, so this is the shared
+// predicate + tests, ready to wire when that lands). The other v0.9.19
+// protocol hunk (stop awaiting inferred async media 12s after message
+// done) needs no port: fleet has no inferred-media wait state, and its
+// quiet_ready settle already fires 8s after message done with no active
+// subagents and no waiting activity.
+#[allow(dead_code)]
+pub fn is_likely_muse_video_prompt(prompt: &str) -> bool {
+  let trimmed = prompt.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  const ZH_KEYWORDS: &[&str] = &[
+    "生成视频",
+    "制作视频",
+    "做个视频",
+    "做一个视频",
+    "做一段视频",
+    "生成一段视频",
+    "视频生成",
+    "转视频",
+    "图生视频",
+    "文生视频",
+    "出视频",
+    "拍一段视频",
+    "生成短视频",
+    "生成动画视频",
+    "视频镜头",
+  ];
+  if ZH_KEYWORDS.iter().any(|kw| trimmed.contains(kw)) {
+    return true;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  const EN_KEYWORDS: &[&str] = &[
+    "generate a video",
+    "generate video",
+    "make a video",
+    "create a video",
+    "video generation",
+    "text to video",
+    "image to video",
+    "text-to-video",
+    "image-to-video",
+    "img2vid",
+    "t2v",
+    "i2v",
+  ];
+  EN_KEYWORDS.iter().any(|kw| low.contains(kw))
+}
+
 fn is_muse_terminal_tool_event(ev_low: &str) -> bool {
   ["result", "done", "complete", "finish", "end", "error", "fail", "cancel"]
     .iter()
@@ -6345,6 +6397,17 @@ where
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn likely_muse_video_prompt_detection() {
+    assert!(is_likely_muse_video_prompt("帮我生成视频，一只猫在跑"));
+    assert!(is_likely_muse_video_prompt("图生视频：用这张图"));
+    assert!(is_likely_muse_video_prompt("Please generate a video of a cat"));
+    assert!(is_likely_muse_video_prompt("do text-to-video for this prompt"));
+    assert!(!is_likely_muse_video_prompt("帮我写一篇文章"));
+    assert!(!is_likely_muse_video_prompt("这个视频讲了什么"));
+    assert!(!is_likely_muse_video_prompt("   "));
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {
