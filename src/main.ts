@@ -51,6 +51,11 @@ import {
   pruneChatFilterPrefs,
   resolveDynamicChatFilter,
 } from "./chat-filter-pills";
+import {
+  deriveGroupTaskBoard,
+  normalizeTaskBoardScale,
+  stepTaskBoardScale,
+} from "./group-task-board";
 
 // 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
 // 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
@@ -2819,6 +2824,14 @@ let mobileMessagesQuery = "";
 // 主界面搜索栏默认隐藏，下拉列表才露出（iOS 信息式）；有关键词时常显。
 let mobileMessagesSearchRevealed = false;
 let mobileGroupToolsOpen = false;
+// 任务看板：展开状态按群记（未手动切换时，有进行中/待处理自动展开）；
+// 缩放档位全局一份并落盘，两端共用。
+const groupTaskBoardOpen = new Map<string, boolean>();
+const TASK_BOARD_SCALE_KEY = "maam.groupTaskBoardScale";
+let groupTaskBoardScale = 1;
+try {
+  groupTaskBoardScale = normalizeTaskBoardScale(localStorage.getItem(TASK_BOARD_SCALE_KEY));
+} catch {}
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -14014,6 +14027,87 @@ function renderGroupMessagesHtml(
           .join(""));
 }
 
+// 任务看板（群聊顶部一条）：本轮每位成员一张卡——谁在做/状态/回执摘要，
+// 失败·待确认·需登录标红排最前；点卡定位到对应消息。展开/收起 +
+// 缩放（-/+ 调卡片整体大小，落盘）。数据从消息推导，无后端新字段。
+function renderGroupTaskBoardHtml(state: ManagerSnapshot, activeGroup: GroupChatRecord): string {
+  const board = deriveGroupTaskBoard(activeGroup.messages, activeGroup.members);
+  const isMobile = isMobilePlatform(state.platform);
+  const manualOpen = groupTaskBoardOpen.get(activeGroup.id);
+  const open = manualOpen ?? (board.running > 0 || board.attention > 0);
+  const viewState = groupMsgViewState(activeGroup.id);
+  const statusLabel = (msg: GroupChatMessage): string =>
+    msg.status === "queued"
+      ? t("候场中")
+      : msg.status === "sending"
+        ? t("思考中…")
+        : msg.status === "streaming"
+          ? msg.task?.awaitDispatch
+            ? t("等待派单")
+            : t("输入中…")
+          : msg.status === "waiting_approval"
+            ? t("待你确认")
+            : msg.status === "needs_auth"
+              ? t("需重新登录")
+              : msg.status === "error"
+                ? msg.task?.submissionUnconfirmed
+                  ? t("提交待确认")
+                  : t("发送受阻")
+                : t("已完成");
+  const cardsHtml = board.cards
+    .map((card) => {
+      const msg = card.message;
+      const meta = resolveMemberMeta(state, card.sender);
+      const name = resolveGroupMessageSenderName(state, msg);
+      const plain = stripBubbleMarkers(msg.content).replace(/\s+/g, " ").trim();
+      const snippet =
+        msg.status === "error" && msg.error
+          ? friendlyApiError(msg.error)
+          : plain
+            ? plain.slice(0, 90)
+            : card.bucket === "running"
+              ? t("等待回复…")
+              : t("暂无回执内容");
+      return `
+        <button class="task-board-card is-${card.bucket}" data-task-board-msg-id="${escapeHtml(msg.id)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" title="${tHtml("定位到这条消息")}">
+          <span class="task-board-card-head">
+            ${renderMemberAvatarNode(state, meta.acc, name, "mini", meta.ext?.kind)}
+            <span class="task-board-card-name">${escapeHtml(name)}</span>
+            ${msg.stageLabel ? `<span class="task-board-card-stage">${escapeHtml(msg.stageLabel)}</span>` : ""}
+            <span class="task-board-card-status">${escapeHtml(statusLabel(msg))}</span>
+          </span>
+          <span class="task-board-card-snippet">${escapeHtml(snippet)}</span>
+        </button>`;
+    })
+    .join("");
+  const summaryParts = [
+    board.attention > 0 ? t("待处理 {0}", board.attention) : "",
+    board.running > 0 ? t("进行中 {0}", board.running) : "",
+    board.done > 0 ? t("已完成 {0}", board.done) : "",
+  ].filter(Boolean);
+  return `
+    <section class="group-task-board ${open ? "is-open" : "is-closed"} ${board.attention > 0 ? "has-attention" : ""}" style="--task-board-scale:${groupTaskBoardScale}" aria-label="${tHtml("任务看板")}">
+      <div class="task-board-bar">
+        <button class="task-board-toggle" data-task-board-toggle="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-expanded="${open}">
+          <span class="task-board-title">${tHtml("任务看板")}</span>
+          <span class="task-board-summary">${escapeHtml(summaryParts.length > 0 ? summaryParts.join(" · ") : t("暂无任务，发一条指令开始派活"))}</span>
+          <span class="task-board-chevron" aria-hidden="true">${open ? "▾" : "▸"}</span>
+        </button>
+        <span class="task-board-zoom" role="group" aria-label="${tHtml("看板缩放")}">
+          <button data-task-board-zoom="-1" type="button" title="${tHtml("缩小看板")}" aria-label="${tHtml("缩小看板")}">−</button>
+          <button data-task-board-zoom="1" type="button" title="${tHtml("放大看板")}" aria-label="${tHtml("放大看板")}">＋</button>
+        </span>
+        ${
+          isMobile
+            ? `<button class="group-filter-expand-btn task-board-expand-all" data-group-expand-all="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-pressed="${viewState.expandAll}">${viewState.expandAll ? tHtml("全部收起") : tHtml("全部展开")}</button>`
+            : ""
+        }
+      </div>
+      ${open ? `<div class="task-board-cards">${cardsHtml || `<div class="task-board-empty">${tHtml("本轮还没有成员任务")}</div>`}</div>` : ""}
+    </section>
+  `;
+}
+
 function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeGroup = state.activeGroupId
     ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -14164,7 +14258,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeFilterEntry = groupViewState.filter
     ? memberEntries.find((m) => sameAccountKey(m.key, groupViewState.filter!))
     : undefined;
-  const groupFilterBarHtml = `
+  const groupFilterBarHtml = isMobile && !activeFilterEntry ? "" : `
     <div class="group-filter-bar">
       ${
         !isMobile
@@ -14401,6 +14495,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
+      ${renderGroupTaskBoardHtml(state, activeGroup)}
       ${groupFilterBarHtml}
       <div class="group-messages-wrap">
         <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
@@ -14900,6 +14995,59 @@ function bindGroupMsgViewControls(scopeRoot: ParentNode): void {
         if (!gid) return;
         groupMsgViewState(gid).filter = null;
         rerenderPreservingScroll();
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-task-board-toggle]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        if (!gid) return;
+        const boardEl = btn.closest(".group-task-board");
+        groupTaskBoardOpen.set(gid, !(boardEl?.classList.contains("is-open") ?? false));
+        rerenderPreservingScroll();
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-task-board-zoom]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const dir = btn.dataset.taskBoardZoom === "-1" ? -1 : 1;
+        groupTaskBoardScale = stepTaskBoardScale(groupTaskBoardScale, dir as 1 | -1);
+        try {
+          localStorage.setItem(TASK_BOARD_SCALE_KEY, String(groupTaskBoardScale));
+        } catch {}
+        // 缩放只改 CSS 变量，不重渲染、不打断滚动与手势。
+        document
+          .querySelectorAll<HTMLElement>(".group-task-board")
+          .forEach((el) => el.style.setProperty("--task-board-scale", String(groupTaskBoardScale)));
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-task-board-msg-id]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        const msgId = btn.dataset.taskBoardMsgId;
+        if (!gid || !msgId) return;
+        const locate = () => {
+          const el = document.querySelector<HTMLElement>(
+            `.group-messages [data-msg-id="${CSS.escape(msgId)}"]`
+          );
+          if (!el) return false;
+          el.scrollIntoView({ block: "center", behavior: "smooth" });
+          el.classList.add("task-board-flash");
+          window.setTimeout(() => el.classList.remove("task-board-flash"), 1600);
+          return true;
+        };
+        if (locate()) return;
+        // 被成员筛选挡住时先清筛选再定位。
+        const vs = groupMsgViewState(gid);
+        if (vs.filter) {
+          vs.filter = null;
+          rerenderPreservingScroll();
+          window.setTimeout(locate, 60);
+        }
       });
     });
   scopeRoot
@@ -24610,6 +24758,11 @@ async function bootstrap(): Promise<void> {
           if (!msgContainer.isConnected) return;
           msgContainer.innerHTML = renderGroupMessagesHtml(snapForRegion, nextGroup, memberAliases);
           bindGroupMessageRegionEvents(snapForRegion, msgContainer);
+          const boardEl = document.querySelector<HTMLElement>(".group-task-board");
+          if (boardEl) {
+            boardEl.outerHTML = renderGroupTaskBoardHtml(snapForRegion, nextGroup);
+            bindGroupMsgViewControls(document);
+          }
           bindChatMessageScrollTracking();
           // 局部渲染不走全量 render 的水合：>256KB 截图 url 为空、
           // 只剩 localPath，不补水合就是无 src 空图（真机截图
