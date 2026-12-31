@@ -686,21 +686,31 @@ impl SessionManager {
     if should_resume_pull {
       self.trigger_cloud_pull_on_resume(app, 25_000);
     }
+    // 上游 v0.10.0 保活/秒开：登录态探针后台跑，不阻塞切账号；
+    // 探针结果经 snapshot 事件回推。原同步等待会让未认证账号
+    // 每次打开都先卡一轮网络请求。
     if needs_cue_probe {
-      let cookie_header = self
-        .read_cue_cookie_header_for_key(app, &key)
-        .await
-        .unwrap_or_default();
-      if crate::protocol_cue::extract_cue_token(&cookie_header).is_some() {
-        let _ = self.refresh_cue_account_status(app, &key.uuid).await;
-      }
+      let mgr_bg = Arc::clone(self);
+      let app_bg = app.clone();
+      let key_bg = key.clone();
+      tauri::async_runtime::spawn(async move {
+        let cookie_header = mgr_bg
+          .read_cue_cookie_header_for_key(&app_bg, &key_bg)
+          .await
+          .unwrap_or_default();
+        if crate::protocol_cue::extract_cue_token(&cookie_header).is_some() {
+          let _ = mgr_bg.refresh_cue_account_status(&app_bg, &key_bg.uuid).await;
+        }
+      });
     } else if needs_lw_probe {
-      let _ = self
-        .refresh_lightweight_account_status(app, key.clone(), false)
-        .await;
-    }
-    if (needs_cue_probe || needs_lw_probe) && self.current_seq.load(Ordering::SeqCst) != next_seq {
-      return Ok(self.get_snapshot().await);
+      let mgr_bg = Arc::clone(self);
+      let app_bg = app.clone();
+      let key_bg = key.clone();
+      tauri::async_runtime::spawn(async move {
+        let _ = mgr_bg
+          .refresh_lightweight_account_status(&app_bg, key_bg, false)
+          .await;
+      });
     }
 
     #[cfg(desktop)]
@@ -811,14 +821,15 @@ impl SessionManager {
             Self::apply_desktop_layout_locked(app, &locked);
             let snap = Self::snapshot_from_locked(&locked);
             drop(locked);
-            if key.provider_id.is_cue() {
+            if key.provider_id.is_cue() && !needs_cue_probe {
               let mgr_bg = Arc::clone(self);
               let app_bg = app.clone();
               let uuid_bg = key.uuid.clone();
               tauri::async_runtime::spawn(async move {
                 let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
               });
-            } else if (key.provider_id.is_xiaodou() || key.provider_id.is_dot())
+            } else if !needs_lw_probe
+              && (key.provider_id.is_xiaodou() || key.provider_id.is_dot())
               && acc.auth_state == AuthState::Authenticated
             {
               let mgr_bg = Arc::clone(self);
@@ -1107,14 +1118,17 @@ impl SessionManager {
           self.active_view_id.store(view_instance_id, Ordering::SeqCst);
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
-          if key.provider_id.is_cue() {
+          if key.provider_id.is_cue() && !needs_cue_probe {
             let mgr_bg = Arc::clone(self);
             let app_bg = app.clone();
             let uuid_bg = key.uuid.clone();
             tauri::async_runtime::spawn(async move {
               let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
             });
-          } else if key.provider_id.is_xiaodou() && acc.auth_state == AuthState::Authenticated {
+          } else if !needs_lw_probe
+            && key.provider_id.is_xiaodou()
+            && acc.auth_state == AuthState::Authenticated
+          {
             let mgr_bg = Arc::clone(self);
             let app_bg = app.clone();
             let key_bg = key.clone();

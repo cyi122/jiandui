@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
@@ -77,7 +78,10 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
     private lateinit var directBtn: Button
+    private lateinit var desktopModeBtn: Button
     private lateinit var refreshBtn: Button
+    private var desktopModeEnabled: Boolean = false
+    private var isCloudPopup: Boolean = false
     private var directToggleAuthConfirmed: Boolean = false
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
@@ -546,7 +550,9 @@ class AccountWebActivity : AppCompatActivity() {
         private const val BLOB_DOWNLOAD_INIT_SCRIPT = """
             (() => {
               try {
-                if (window !== window.top || window.__maamBlobDownloads) return;
+                const dlHost = (location.hostname || '').toLowerCase();
+                const skipObjectUrlHook = (window !== window.top) || ['muse.ai', 'museai.com', 'hatch.ai', 'meta.ai', 'metaaiusercontent.com', 'ecto1usercontent.com', 'metaaivm.com', 'novnc.com', 'livekit.cloud', 'browserbase.com', 'e2b.dev', 'e2b.app', 'daytona.io'].some((d) => dlHost === d || dlHost.endsWith('.' + d));
+                if (skipObjectUrlHook || window.__maamBlobDownloads) return;
                 const objectUrls = new Map();
                 const downloads = new Map();
                 window.__maamBlobDownloads = downloads;
@@ -597,6 +603,32 @@ class AccountWebActivity : AppCompatActivity() {
             return raw
                 .replace("; wv)", ")")
                 .replace(Regex("""Version/\d+(?:\.\d+)*\s+"""), "")
+        }
+
+        // 上游 v0.10.1 桌面模式：选择持久化 + 桌面 UA + 1280 viewport。
+        private const val DESKTOP_MODE_PREF_KEY = "webview_desktop_mode"
+        private const val DESKTOP_VIEWPORT_SCRIPT = """
+            (() => {
+              try {
+                const screenW = Math.min(window.screen && window.screen.width ? window.screen.width : 390, window.outerWidth || 390) || 390;
+                const scale = Math.min(1, Math.max(0.25, +(screenW / 1280).toFixed(4)));
+                const content = 'width=1280, initial-scale=' + scale + ', minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes';
+                let meta = document.querySelector('meta[name="viewport"]');
+                if (!meta) {
+                  meta = document.createElement('meta');
+                  meta.setAttribute('name', 'viewport');
+                  (document.head || document.documentElement).appendChild(meta);
+                }
+                if (meta.getAttribute('content') !== content) {
+                  meta.setAttribute('content', content);
+                }
+              } catch (_) {}
+            })();
+        """
+
+        private fun desktopUserAgent(raw: String): String {
+            val ver = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(raw)?.groupValues?.get(1) ?: "120.0.0.0"
+            return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$ver Safari/537.36"
         }
 
         private fun parseContentDispositionFilename(header: String?): String? {
@@ -1174,6 +1206,9 @@ class AccountWebActivity : AppCompatActivity() {
         runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
+        desktopModeEnabled = applicationContext
+            .getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+            .getBoolean(DESKTOP_MODE_PREF_KEY, false)
         buildNativeHierarchy()
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = true
@@ -1345,6 +1380,25 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
+        desktopModeBtn = Button(this).apply {
+            textSize = 13f
+            isAllCaps = false
+            minWidth = dp(52)
+            setOnClickListener {
+                desktopModeEnabled = !desktopModeEnabled
+                applicationContext
+                    .getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(DESKTOP_MODE_PREF_KEY, desktopModeEnabled)
+                    .apply()
+                updateDesktopModeButtonLabel()
+                applyUserAgentMode(mainWebView)
+                applyUserAgentMode(popupWebView)
+                (popupWebView ?: mainWebView)?.reload()
+            }
+        }
+        updateDesktopModeButtonLabel()
+
         refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
@@ -1369,6 +1423,7 @@ class AccountWebActivity : AppCompatActivity() {
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
         topBar.addView(directBtn)
+        topBar.addView(desktopModeBtn)
         topBar.addView(refreshBtn)
 
         val contentFrame = FrameLayout(this).apply {
@@ -1591,6 +1646,7 @@ class AccountWebActivity : AppCompatActivity() {
         directBtn.isEnabled = true
         directToggleAuthConfirmed = spec.directToggleReady
         refreshDirectBtnVisibility()
+        updateDesktopModeButtonLabel()
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
@@ -1721,11 +1777,13 @@ class AccountWebActivity : AppCompatActivity() {
                     }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    applyDesktopViewportIfEnabled(view)
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    applyDesktopViewportIfEnabled(view)
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
                         runCatching { view.evaluateJavascript(bridgeJs, null) }
                     }
@@ -1956,6 +2014,9 @@ class AccountWebActivity : AppCompatActivity() {
         spec: AndroidAccountSessionSpec,
         resultMsg: Message,
     ): Boolean {
+        val mainUri = mainWebView?.url?.let(Uri::parse)
+        isCloudPopup = isCloudBrowserProvider(spec.providerId) &&
+            AccountSessionCoordinator.hostMatchesAllowed(mainUri, spec.allowedHosts)
         val popup = WebView(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
@@ -2027,12 +2088,16 @@ class AccountWebActivity : AppCompatActivity() {
                     ""
                 }
                 val uri = Uri.parse(url)
+                val cloudAllowed = isCloudBrowserProvider(spec.providerId) && isCloudPopup &&
+                    uri.scheme.equals("https", ignoreCase = true) &&
+                    !AccountSessionCoordinator.isGoogleOAuthHost(uri)
                 if (boundName != spec.uuid ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !cloudAllowed)
                 ) {
                     destroyPopupWebView()
                     return
                 }
+                applyDesktopViewportIfEnabled(view)
                 val host = uri.host ?: ""
                 popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
@@ -2084,6 +2149,29 @@ class AccountWebActivity : AppCompatActivity() {
         transport.webView = popup
         resultMsg.sendToTarget()
         return true
+    }
+
+    private fun isCloudBrowserProvider(providerId: String): Boolean =
+        providerId == "muse" || providerId == "hark" || providerId == "cue"
+
+    private fun updateDesktopModeButtonLabel() {
+        if (!::desktopModeBtn.isInitialized) return
+        desktopModeBtn.text = if (desktopModeEnabled) {
+            AccountSessionLanguage.text("移动", "Mobile")
+        } else {
+            AccountSessionLanguage.text("桌面", "Desktop")
+        }
+    }
+
+    private fun applyUserAgentMode(wv: WebView?) {
+        if (wv == null) return
+        val defaultUa = sanitizeAndroidUserAgent(WebSettings.getDefaultUserAgent(this))
+        wv.settings.userAgentString = if (desktopModeEnabled) desktopUserAgent(defaultUa) else defaultUa
+    }
+
+    private fun applyDesktopViewportIfEnabled(wv: WebView?) {
+        if (!desktopModeEnabled || wv == null) return
+        runCatching { wv.evaluateJavascript(DESKTOP_VIEWPORT_SCRIPT, null) }
     }
 
     private fun refreshDirectBtnVisibility() {
@@ -2276,6 +2364,7 @@ class AccountWebActivity : AppCompatActivity() {
     private fun destroyPopupWebView() {
         val popup = popupWebView
         popupWebView = null
+        isCloudPopup = false
         popupInputEnabled = false
         popupOverlayRoot.visibility = View.GONE
         popupDomainLabel.text = ""
@@ -2351,9 +2440,7 @@ class AccountWebActivity : AppCompatActivity() {
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 val cleanUa = sanitizeAndroidUserAgent(userAgentString)
-                if (cleanUa != userAgentString) {
-                    userAgentString = cleanUa
-                }
+                userAgentString = if (desktopModeEnabled) desktopUserAgent(cleanUa) else cleanUa
             }
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
@@ -2405,7 +2492,10 @@ class AccountWebActivity : AppCompatActivity() {
             runCatching { request.deny() }
             return
         }
-        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts)
+        val originTrusted = AccountSessionCoordinator.hostMatchesAllowed(request.origin, spec.allowedHosts) ||
+            (isCloudBrowserProvider(spec.providerId) && isCloudPopup && popupWebView != null &&
+                request.origin?.scheme.equals("https", ignoreCase = true) == true &&
+                !AccountSessionCoordinator.isGoogleOAuthHost(request.origin))
         val requested = request.resources ?: emptyArray()
         val targetResources = ArrayList<String>()
         for (res in requested) {
@@ -2481,6 +2571,14 @@ class AccountWebActivity : AppCompatActivity() {
             return true
         }
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        // 上游 v0.10.1 云浏览器：弹窗内 https 导航放行（下载链接除外）。
+        if (isPopup && isCloudBrowserProvider(spec.providerId) && isCloudPopup &&
+            uri.scheme.equals("https", ignoreCase = true) &&
+            !AccountSessionCoordinator.isGoogleOAuthHost(uri) &&
+            !shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || isPopup)
+        ) {
+            return false
+        }
         val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
         val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
         val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&

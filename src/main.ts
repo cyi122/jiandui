@@ -15277,13 +15277,11 @@ function bindGroupMessageRegionEvents(
       if (!pid || !rawUuid) return;
       const uuid = pid === "cue" ? parseCueRoleUuid(rawUuid).baseUuid : rawUuid;
       viewMode = "provider";
-      const alreadyWarm = state.warmAccounts.some(
-        (k) => k.providerId === pid && k.uuid === uuid
-      );
+      // 上游 v0.10.0 秒开：乐观切换一律先行，不等 warm 状态。
       const ok = await callCommand(
         "switch_account",
         { providerId: pid, uuid },
-        alreadyWarm ? null : { providerId: pid, uuid }
+        { providerId: pid, uuid }
       );
       if (ok && isMobilePlatform(state.platform)) {
         const refreshed = snapshot?.accounts.find(
@@ -15465,18 +15463,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const targetAccount = state.accounts.find(
       (a) => a.providerId === targetPid && a.uuid === uuid
     );
-    const alreadyWarm = state.warmAccounts.some(
-      (k) => k.providerId === targetPid && k.uuid === uuid
-    );
     if (usesNativeDirectStage(targetAccount)) {
       cueStageError = "";
     }
     const ok = await callCommand(
       "switch_account",
       { providerId: targetPid, uuid },
-      alreadyWarm || usesNativeDirectStage(targetAccount)
-        ? null
-        : { providerId: targetPid, uuid }
+      { providerId: targetPid, uuid }
     );
     if (ok && isMobilePlatform(state.platform)) {
       const refreshed = snapshot?.accounts.find(
