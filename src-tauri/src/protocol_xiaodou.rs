@@ -1459,10 +1459,15 @@ impl XiaodouSseAccumulator {
     // 同一气泡的多种表示（patch blocks / message / root）可能
     // 同时进累积器：同代次、内容互含或差首字的 block 是同一
     // 表示的重复，合并成一份而不是拼接重复。顺序分片（互不
-    // 包含）照常拼接；代码 block 不参与去重（分片续写）。
+    // 包含）照常拼接。代码 block 此前不参与去重：同一代码
+    // 以 code_block 与带围栏文本两种表示同时进来时双份拼接、
+    // 围栏开关错位渲染成碎片（2027-01-01 复测 P0 形态之一）；
+    // 现在代码与文本/跨来源代码互含也去重，顺序续写分片
+    // 互不包含不受影响。
     struct KeptBlock {
       generation: u32,
       source: &'static str,
+      bid: String,
       is_code: bool,
       language: String,
       content: String,
@@ -1484,35 +1489,53 @@ impl XiaodouSseAccumulator {
       } else {
         "patch"
       };
-      let compact = if block.is_code {
-        String::new()
-      } else {
-        crate::reply_capture::compact_reply_text(&block.content)
-      };
-      if !block.is_code {
-        let dup_pos = kept.iter().position(|k| {
-          k.generation == block.generation
-            && !k.is_code
-            && blocks_are_same_repr(
-              k.source,
-              &k.content,
-              &k.compact,
-              source,
-              &block.content,
-              &compact,
-            )
-        });
-        if let Some(pos) = dup_pos {
-          let merged =
-            crate::reply_capture::merge_reply_texts(&kept[pos].content, &block.content);
-          kept[pos].compact = crate::reply_capture::compact_reply_text(&merged);
-          kept[pos].content = merged;
-          continue;
+      let compact = crate::reply_capture::compact_reply_text(&block.content);
+      let dup_pos = kept.iter().position(|k| {
+        if k.generation != block.generation {
+          return false;
         }
+        if !k.is_code && !block.is_code {
+          return blocks_are_same_repr(
+            k.source,
+            &k.content,
+            &k.compact,
+            source,
+            &block.content,
+            &compact,
+          );
+        }
+        // 涉及代码 block：归一化互含（≥16 字）才认同一表示；
+        // 代码-代码再加来源/block 限制，顺序续写的两个代码
+        // 分片即使偶然互含也不吞。
+        let min_len = k.compact.chars().count().min(compact.chars().count());
+        if min_len < 16 {
+          return false;
+        }
+        if k.is_code && block.is_code && k.source == source && k.bid != bid {
+          return false;
+        }
+        k.compact.contains(&compact) || compact.contains(&k.compact)
+      });
+      if let Some(pos) = dup_pos {
+        let render = |is_code: bool, language: &str, content: &str| {
+          if is_code {
+            format!("\n```{language}\n{content}\n```\n")
+          } else {
+            content.to_string()
+          }
+        };
+        let kept_rendered = render(kept[pos].is_code, &kept[pos].language, &kept[pos].content);
+        let new_rendered = render(block.is_code, &block.language, &block.content);
+        let merged = crate::reply_capture::merge_reply_texts(&kept_rendered, &new_rendered);
+        kept[pos].is_code = false;
+        kept[pos].compact = crate::reply_capture::compact_reply_text(&merged);
+        kept[pos].content = merged;
+        continue;
       }
       kept.push(KeptBlock {
         generation: block.generation,
         source,
+        bid: bid.to_string(),
         is_code: block.is_code,
         language: block.language.clone(),
         content: block.content.clone(),
@@ -4110,6 +4133,37 @@ mod tests {
       acc.combined_text(),
       "第一条到了\n\nhttps://example.com/only-blocks"
     );
+  }
+
+  #[test]
+  fn combined_text_code_block_and_fenced_text_repr_deduped() {
+    // 同一代码以 message 带围栏文本 + patch code_block 两种
+    // 表示进来：旧 combined 代码 block 不去重，双份拼接围栏
+    // 开关错位、渲染碎片。去重后只剩一份完整围栏代码。
+    let lines: Vec<String> = (1..=30).map(|i| format!("print({i})  # {i}")).collect();
+    let code = lines.join("\n");
+    let fenced = format!("```python\n{code}\n```");
+    let mut acc = XiaodouSseAccumulator::new();
+    let msg = json!({ "message": {
+      "message_id": "m1", "user_type": 2,
+      "content": json!({ "text": fenced }).to_string()
+    }});
+    acc.push_event("STREAM_MSG_NOTIFY", &msg.to_string());
+    let patch = json!({
+      "patch_op": [{
+        "patch_type": 1, "patch_object": "b1",
+        "patch_value": { "content_block": [{
+          "block_id": "b1", "block_type": 10000,
+          "content": { "code_block": { "language": "python", "code": code } }
+        }]}
+      }]
+    });
+    acc.push_event("CHUNK_DELTA", &patch.to_string());
+    let combined = acc.combined_text();
+    assert_eq!(combined.matches("```").count(), 2, "{combined}");
+    for line in &lines {
+      assert_eq!(combined.matches(line.as_str()).count(), 1, "dup/lost: {line}");
+    }
   }
 
   #[test]

@@ -15122,3 +15122,13 @@ body.wx-col-resizing * {
 .wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
   overscroll-behavior: contain;
 }
+/* 边缘返回消息区起手（2027-01-01 复测半过）：.mobile-shell
+   已 pan-y，但消息滚动容器默认 auto（pan-x+pan-y），横拖在
+   消息区被浏览器抢去滚动、pointercancel，顶部区（非滚动
+   区）却能成。滚动容器预先 pan-y：竖滚归浏览器、横拖归
+   pointer 事件。代码块等内层横滚容器不受影响（touch-action
+   交集只算到最近滚动祖先）。本段留文件末尾防后段覆盖。 */
+.wx-mobile .group-messages,
+.wx-mobile .mobile-im-scroll {
+  touch-action: pan-y;
+}

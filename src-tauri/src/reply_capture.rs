@@ -266,7 +266,15 @@ pub fn restore_head_prefix(complete: &str, missing: &str) -> Option<String> {
   // ② 头本身已完整出现在 missing 里——不是缺失，是重复段；
   // ③ 对齐锚点在 missing 里出现多次——位置不唯一，认哪个都错。
   let head_len = head - common_prefix;
-  if head_len > 16 && overlap < head_len {
+  // ① 例外：头是完整首段（段落分隔/句末标点收尾）时是真
+  // 首段丢失，证据短于头也补——上一轮守卫误伤此形态且
+  // 单测从未真跑（2027-01-01 复测时独立编译才发现）。
+  let head_raw_early = &complete[c[common_prefix.min(head)].1..c[head].1];
+  let head_is_whole_para = head_raw_early.contains("\n\n")
+    || head_raw_early
+      .trim_end()
+      .ends_with(['。', '.', '！', '!', '？', '?']);
+  if head_len > 16 && overlap < head_len && !head_is_whole_para {
     return None;
   }
   if head_len >= 4 {
@@ -355,18 +363,28 @@ pub fn merge_complete_reply(candidates: &[&str]) -> String {
     .iter()
     .map(|c| compact_reply_text(c))
     .collect();
-  if let Some((idx, longest)) = compacts
+  // 同归一化长度时优先围栏平衡、原文更长者：带围栏版与
+  // 无围栏版 compact 等长，max_by_key 取最后一个会把围栏
+  // 选丢（上一轮单测从未真跑，独立编译才发现）。
+  let best_idx = compacts
     .iter()
     .enumerate()
-    .max_by_key(|(_, c)| c.chars().count())
-  {
-    if longest.chars().count() >= 16
-      && compacts
-        .iter()
-        .all(|c| c.is_empty() || longest.contains(c.as_str()))
-    {
-      return candidates[idx].trim().to_string();
-    }
+    .filter(|(_, c)| {
+      c.chars().count() >= 16
+        && compacts
+          .iter()
+          .all(|o| o.is_empty() || c.contains(o.as_str()))
+    })
+    .max_by_key(|(idx, c)| {
+      (
+        c.chars().count(),
+        fence_line_count(candidates[*idx]) % 2 == 0 && fence_line_count(candidates[*idx]) > 0,
+        candidates[*idx].len(),
+      )
+    })
+    .map(|(idx, _)| idx);
+  if let Some(idx) = best_idx {
+    return candidates[idx].trim().to_string();
   }
   let mut out = String::new();
   for cand in candidates {
@@ -562,6 +580,23 @@ pub fn apply_ambiguous_chunk(existing: &str, chunk: &str) -> String {
       continue;
     }
     if e_chars[e.len() - overlap..] == c_chars[..overlap] {
+      // 周期性文本误拼守卫（2027-01-01 复测 P0 仍在：上一轮
+      // 只守了补头/候选池，没守这里）：编号代码 print(1)/
+      // print(2)… 模板重复时，累积后缀与分片前缀错位一截
+      // 也能凑出重叠，切片拼装把中间整段删掉、碎片交错
+      // （pri# 3…）。真首尾重叠（「正在截」+「在截取…」）
+      // 重叠短且锚点在累积里只出现一次；重叠过长（本质是
+      // 累计快照/重放）或锚点多处出现（位置不唯一）时不许
+      // 切片，改走合并保全文，宁可多一段不可删字。
+      let anchor_len = overlap.min(12);
+      let anchor = &c_chars[..anchor_len];
+      let occurrences = e_chars
+        .windows(anchor_len)
+        .filter(|w| *w == anchor)
+        .count();
+      if overlap > 16 || (overlap >= 6 && occurrences > 1) {
+        return merge_reply_texts(existing, chunk);
+      }
       let last = c[overlap - 1];
       let rest_start = last.1 + chunk[last.1..].chars().next().map_or(0, char::len_utf8);
       return format!("{existing}{}", &chunk[rest_start..]);
@@ -827,6 +862,32 @@ pub fn strip_marker_bubbles(text: &str) -> String {
   }
 }
 
+/// 代码围栏行数：奇数 = 围栏破损（开启未闭合/闭合被切碎）。
+fn fence_line_count(text: &str) -> usize {
+  text
+    .lines()
+    .filter(|line| line.trim_start().starts_with("```"))
+    .count()
+}
+
+/// `needle` 的 8 字窗口有多大比例出现在 `haystack` 里：
+/// 同一回复的碎片版与完整版窗口重叠高，无关文本接近零。
+fn window_overlap_ratio(needle: &str, haystack: &str) -> f64 {
+  let n: Vec<char> = needle.chars().collect();
+  if n.len() < 8 {
+    return 0.0;
+  }
+  let total = n.len() - 7;
+  let hit = n
+    .windows(8)
+    .filter(|w| {
+      let s: String = w.iter().collect();
+      haystack.contains(&s)
+    })
+    .count();
+  hit as f64 / total as f64
+}
+
 /// 把回拉到的完整文本与流式已抓文本合并：差首字先补头（两个
 /// 方向都算，补完再补对方独有的段落，不许补完又丢弃），互含
 /// 取完整者，否则把缺失段落追加；段落级同样认差首字（第二
@@ -856,6 +917,23 @@ pub fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
     }
     if cs.contains(&cp) {
       return streamed.to_string();
+    }
+  }
+  // 碎片救援（2027-01-01 复测 P0）：流式累积已被误拼成碎片
+  // （围栏破损、行被切碎）时，后续合并只会把碎片保留下来，
+  // 回拉到的完整版也救不回。回拉版围栏平衡、流式版围栏
+  // 破损、两者长度相当且文本高度重叠（同一回复）时，完整
+  // 版直接胜出。缺首字形态两版围栏都平衡，不触发；流式版
+  // 独有工具块时不救援，防把工具调用丢掉。
+  if fence_line_count(streamed) % 2 == 1
+    && fence_line_count(pulled) % 2 == 0
+    && !streamed.contains("fleet-phone")
+    && !streamed.contains("diehao-desktop")
+  {
+    let cs_len = cs.chars().count();
+    let cp_len = cp.chars().count();
+    if cs_len >= 128 && cp_len * 10 >= cs_len * 9 && window_overlap_ratio(&cp, &cs) >= 0.5 {
+      return pulled.to_string();
     }
   }
   // 差首字对齐：回拉版缺首字但带代码块/分段时把首字补回回拉版，
@@ -1611,5 +1689,37 @@ mod tests {
       assert!(merged.contains(line.as_str()), "line lost: {line}");
     }
     assert!(!merged.contains("pri#"), "fragmented: {merged:.120}");
+  }
+
+  #[test]
+  fn periodic_overlap_assembly_never_slices_and_fragment_rescue() {
+    // 2027-01-01 复测 P0 仍在：上一轮只守补头/候选池，
+    // 首尾重叠拼装仍会错位切片。累积到第 10 行、分片是
+    // 后段窗口时不许切掉中间行拼出碎片，合并保全文。
+    let lines: Vec<String> = (1..=30).map(|i| format!("print({i})  # {i}")).collect();
+    let existing = lines[..10].join("\n");
+    let tail_window = lines[20..].join("\n");
+    let merged = apply_ambiguous_chunk(&existing, &tail_window);
+    for line in lines[..10].iter().chain(lines[20..].iter()) {
+      assert!(merged.contains(line.as_str()), "line lost: {line}");
+    }
+    assert!(!merged.contains("pri#"), "fragmented: {merged:.120}");
+    // 真首尾重叠（短且锚点唯一）照常拼装不重复。
+    assert_eq!(
+      apply_ambiguous_chunk("正在截", "在截取当前屏幕。"),
+      "正在截取当前屏幕。"
+    );
+    // 碎片救援：流式版围栏破损+行切碎，回拉完整版胜出；
+    // 缺首字版（围栏平衡）不触发救援、首字照常补回。
+    let fenced = format!("```python\n{}\n```", lines.join("\n"));
+    let fragmented = format!(
+      "print(3)\n\n```python\nprint(1)  # 1\npr)  # 2\npri# 3print(4)# 4\n{}",
+      lines[4..].join("\n")
+    );
+    assert_eq!(merge_reply_texts(&fragmented, &fenced), fenced);
+    assert_eq!(apply_snapshot(&fragmented, &fenced), fenced);
+    let missing_head = format!("```python\n{}\n```", lines[1..].join("\n"));
+    let merged = merge_reply_texts(&fenced, &missing_head);
+    assert!(merged.contains(&lines[0]), "head lost: {merged:.120}");
   }
 }

@@ -99,14 +99,49 @@ function animateEl(
   el: HTMLElement,
   keyframes: Keyframe[],
   duration: number,
-  easing: string = HIG_EASE
+  easing: string = HIG_EASE,
+  hold = false
 ): Animation | null {
   if (typeof el.animate !== "function") return null;
   try {
-    return el.animate(keyframes, { duration, easing, fill: "both" });
+    const anim = el.animate(keyframes, { duration, easing, fill: "both" });
+    if (!hold) {
+      // fill:"both" 播完不清理，终帧 transform 会永久残留：
+      // transform 使元素成为 fixed 后代的包含块，底栏/输入框
+      // 就以 shell 为底定位、错位到屏幕中段（真机实锤，边缘
+      // 返回后底栏上移 2/3）。非 hold 动画播完即 cancel 撤掉
+      // 填充效果；超时兜底防隐藏页动画暂停永不 finish。
+      const clear = () => {
+        try { anim.cancel(); } catch { /* 已取消 */ }
+      };
+      anim.finished.then(clear, clear);
+      window.setTimeout(clear, duration + 200);
+    }
+    return anim;
   } catch {
     return null;
   }
+}
+
+/** 清掉动效在元素上留的全部内联样式与动画填充（见 animateEl）。 */
+function clearMotionStyles(el: HTMLElement): void {
+  el.getAnimations?.().forEach((a) => a.cancel());
+  el.style.transform = "";
+  el.style.opacity = "";
+  el.style.position = "";
+  el.style.zIndex = "";
+  el.style.boxShadow = "";
+  el.style.userSelect = "";
+}
+
+/** 完成回调只许跑一次：finished 与超时兜底会双触发。 */
+function once(fn: () => void): () => void {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
 }
 
 /**
@@ -163,7 +198,13 @@ export function playNavTransition(
   clone.classList.add("hig-nav-clone");
   clone.setAttribute("aria-hidden", "true");
   root.appendChild(clone);
-  const cleanup = () => clone.remove();
+  // 完成必须清 shell 内联样式+动画填充：只删克隆不清 shell，
+  // 残留 transform/position 让 fixed 底栏以 shell 为包含块
+  // 错位（真机：返回后底栏上移、下方大片白，切 tab 才恢复）。
+  const cleanup = once(() => {
+    clone.remove();
+    clearMotionStyles(shell);
+  });
   if (kind === "push") {
     clone.style.zIndex = "1";
     shell.style.position = "relative";
@@ -172,7 +213,9 @@ export function playNavTransition(
     const a = animateEl(
       shell,
       [{ transform: "translate3d(100%, 0, 0)" }, { transform: "translate3d(0, 0, 0)" }],
-      HIG_PUSH_MS
+      HIG_PUSH_MS,
+      HIG_EASE,
+      true
     );
     animateEl(
       clone,
@@ -180,15 +223,13 @@ export function playNavTransition(
         { transform: "translate3d(0, 0, 0)", opacity: 1 },
         { transform: "translate3d(-28%, 0, 0)", opacity: 0.82 },
       ],
-      HIG_PUSH_MS
+      HIG_PUSH_MS,
+      HIG_EASE,
+      true
     );
-    const done = () => {
-      shell.style.boxShadow = "";
-      cleanup();
-    };
-    if (a) a.finished.then(done, done);
-    else done();
-    window.setTimeout(done, HIG_PUSH_MS + 120);
+    if (a) a.finished.then(cleanup, cleanup);
+    else cleanup();
+    window.setTimeout(cleanup, HIG_PUSH_MS + 120);
   } else {
     clone.style.zIndex = "2";
     clone.style.boxShadow = "-12px 0 32px rgba(0, 0, 0, 0.18)";
@@ -200,12 +241,16 @@ export function playNavTransition(
         { transform: "translate3d(-28%, 0, 0)", opacity: 0.82 },
         { transform: "translate3d(0, 0, 0)", opacity: 1 },
       ],
-      HIG_POP_MS
+      HIG_POP_MS,
+      HIG_EASE,
+      true
     );
     const a = animateEl(
       clone,
       [{ transform: "translate3d(0, 0, 0)" }, { transform: "translate3d(100%, 0, 0)" }],
-      HIG_POP_MS
+      HIG_POP_MS,
+      HIG_EASE,
+      true
     );
     if (a) a.finished.then(cleanup, cleanup);
     else cleanup();
@@ -332,10 +377,12 @@ export function attachSheetDrag(root: HTMLElement, onDismiss: () => void): void 
             { transform: `translate3d(0, ${dy}px, 0)` },
             { transform: `translate3d(0, ${height + 24}px, 0)` },
           ],
-          220
+          220,
+          HIG_EASE,
+          true
         );
-        animateEl(overlay, [{ opacity: overlay.style.opacity || 1 }, { opacity: 0 }], 220, "ease-out");
-        const done = () => onDismiss();
+        animateEl(overlay, [{ opacity: overlay.style.opacity || 1 }, { opacity: 0 }], 220, "ease-out", true);
+        const done = once(() => onDismiss());
         if (a) a.finished.then(done, done);
         else done();
         window.setTimeout(done, 340);
@@ -406,7 +453,8 @@ export function attachEdgeBack(
       const up = (e: PointerEvent) => {
         cleanup();
         if (!locked) return;
-        samples.push({ y: e.clientX, t: e.timeStamp });
+        // pointercancel 坐标不可靠（常为 0），不进速度样本。
+        if (e.type !== "pointercancel") samples.push({ y: e.clientX, t: e.timeStamp });
         const v = velocity(samples);
         if (shouldCompleteEdgeBack(dx, v)) {
           const a = animateEl(
@@ -415,16 +463,18 @@ export function attachEdgeBack(
               { transform: `translate3d(${dx}px, 0, 0)` },
               { transform: "translate3d(100%, 0, 0)" },
             ],
-            240
+            240,
+            HIG_EASE,
+            true
           );
-          const done = () => onBack();
+          // 不清样式：onBack 可能异步重渲染（单聊关 overlay），
+          // 先清会让已滑出的页面闪回一帧；旧元素随重渲染丢弃。
+          const done = once(() => onBack());
           if (a) a.finished.then(done, done);
           else done();
           window.setTimeout(done, 360);
         } else {
-          shell.style.transform = "";
-          shell.style.boxShadow = "";
-          shell.style.userSelect = "";
+          clearMotionStyles(shell);
           animateEl(
             shell,
             [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }],
