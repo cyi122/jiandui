@@ -14877,6 +14877,10 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
         mobileGroupListOpen = true;
         render({ force: true });
       });
+    } else if (modal.kind === "cue-auth") {
+      // 单聊是全屏 overlay 舞台，同样挂边缘返回（此前只挂群聊，
+      // 单聊左滑返回确定性缺失，真机实锤）。
+      attachEdgeBack(root, () => void closeCurrentModal(), ".direct-fullscreen-overlay");
     }
   }
   if (!isMobile) { applyDesktopSidebarDom(false); syncDesktopLeftPaneWidthToBackend(false); }

@@ -15090,3 +15090,35 @@ body.wx-col-resizing * {
 @media (prefers-reduced-motion: reduce) {
   .hig-nav-clone { display: none; }
 }
+
+/* ===== 2027-01-01 真机五处修复（教训见 DESIGN.md §8） =====
+   本段必须留在文件末尾：移动端主题段在后段同等优先级会盖掉
+   前面的 needs-you 红色与红边（真机实锤），靠后+更高特异性双保险。 */
+/* Android WebView 本就在状态栏下方，32px 是 iOS 全屏垫高，
+   安卓再垫会标题下移、底部留白（首页初始位置不对）。 */
+:root[data-platform="android"] .mobile-shell {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.wx-mobile .wx-brand-tag.needs-you {
+  background: rgba(217, 45, 32, 0.14);
+  color: #d92d20;
+  font-weight: 600;
+}
+.wx-mobile .wx-mob-chat-row.needs-you {
+  box-shadow: inset 3px 0 0 #d92d20;
+}
+/* sheet 抓手：真实元素 + 预先 touch-action:none，手势归属在
+   按下前就定死，不被浏览器抢去滚动。 */
+.hig-sheet-grabber {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  z-index: 5;
+  touch-action: none;
+  cursor: grab;
+}
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card {
+  overscroll-behavior: contain;
+}

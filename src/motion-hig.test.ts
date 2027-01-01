@@ -1,6 +1,7 @@
 // @ts-ignore - @types/node not installed; test runs via tsc emit + node
 import assert from "node:assert/strict";
 import {
+  decideEdgeLock,
   decideNavTransition,
   flipDeltas,
   shouldCompleteEdgeBack,
@@ -50,3 +51,11 @@ assert.deepEqual(
 );
 
 console.log("motion-hig tests passed");
+
+// 边缘方向锁：起手稍斜等待不放弃，横向占优锁定，明显竖滚放弃。
+assert.equal(decideEdgeLock(6, 9), "wait");
+assert.equal(decideEdgeLock(14, 16), "lock");
+assert.equal(decideEdgeLock(20, 8), "lock");
+assert.equal(decideEdgeLock(4, 40), "abandon");
+assert.equal(decideEdgeLock(-20, 0), "abandon");
+console.log("edge-lock tests passed");

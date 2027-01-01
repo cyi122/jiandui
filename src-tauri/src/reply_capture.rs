@@ -257,7 +257,35 @@ pub fn restore_head_prefix(complete: &str, missing: &str) -> Option<String> {
       }
     }
   }
-  let (_, head, pos) = best?;
+  let (overlap, head, pos) = best?;
+  // 周期性文本误对齐守卫（2027-01-01 小豆 30 行编号代码真机
+  // 错乱）：print(1)/print(2)… 模板重复时错位一截也能凑出
+  // 对齐，把头插进正文中间、多版碎片交错。宁可不补头（合并
+  // 走追加/选完整版）也不误插：
+  // ① 要插入的头比对齐证据还长得多——证据撑不起这么大的头；
+  // ② 头本身已完整出现在 missing 里——不是缺失，是重复段；
+  // ③ 对齐锚点在 missing 里出现多次——位置不唯一，认哪个都错。
+  let head_len = head - common_prefix;
+  if head_len > 16 && overlap < head_len {
+    return None;
+  }
+  if head_len >= 4 {
+    let head_compact: String = c_chars[common_prefix..head].iter().collect();
+    if m_text.contains(&head_compact) {
+      return None;
+    }
+  }
+  let anchor_len = overlap.min(16);
+  if anchor_len >= 6 {
+    let anchor = &c_chars[head..head + anchor_len];
+    let occurrences = m_chars
+      .windows(anchor_len)
+      .filter(|w| *w == anchor)
+      .count();
+    if occurrences > 1 {
+      return None;
+    }
+  }
   let head_start = c[common_prefix.min(head)].1;
   let core_start = c[head].1;
   let head_raw = complete[head_start..core_start].trim_start();
@@ -319,6 +347,27 @@ pub fn pick_complete_reply<'a>(candidates: &[&'a str]) -> &'a str {
 /// 候选池形成处（content/content_v2/display/content 等）统一走
 /// 这里，不许先到先得或按长度选边把首字选丢。
 pub fn merge_complete_reply(candidates: &[&str]) -> String {
+  // 一份表示已完整包含其余全部表示（归一化口径）时直接取它：
+  // content/code_block/content_v2 多表示池里完整版就在其中，
+  // 再逐份 merge 只会给周期性文本误对齐留机会（30 行编号
+  // 代码真机碎片拼接）。互含判定与 merge_reply_texts 同口径。
+  let compacts: Vec<String> = candidates
+    .iter()
+    .map(|c| compact_reply_text(c))
+    .collect();
+  if let Some((idx, longest)) = compacts
+    .iter()
+    .enumerate()
+    .max_by_key(|(_, c)| c.chars().count())
+  {
+    if longest.chars().count() >= 16
+      && compacts
+        .iter()
+        .all(|c| c.is_empty() || longest.contains(c.as_str()))
+    {
+      return candidates[idx].trim().to_string();
+    }
+  }
   let mut out = String::new();
   for cand in candidates {
     if cand.trim().is_empty() {
@@ -1531,5 +1580,36 @@ mod tests {
       complete
     );
     assert_eq!(merge_reply_texts(&missing, &complete), complete);
+  }
+
+  #[test]
+  fn periodic_code_candidates_never_fragment() {
+    // 2027-01-01 真机：小豆 30 行编号代码多表示合并成碎片
+    // （print(3) 打头、pri# 3…）。完整版在候选池里时必须
+    // 原样胜出；缺头版与完整版合并也不许插乱。
+    let lines: Vec<String> = (1..=30).map(|i| format!("print({i})  # {i}")).collect();
+    let fenced = format!("```python\n{}\n```", lines.join("\n"));
+    let unfenced = lines.join("\n");
+    for cands in [
+      vec!["print(3)", fenced.as_str(), unfenced.as_str()],
+      vec![unfenced.as_str(), "print(3)", fenced.as_str()],
+      vec![fenced.as_str(), unfenced.as_str()],
+    ] {
+      assert_eq!(merge_complete_reply(&cands), fenced);
+    }
+    let missing_head = lines[2..].join("\n");
+    let merged = merge_reply_texts(&missing_head, &fenced);
+    for line in &lines {
+      assert!(merged.contains(line.as_str()), "line lost: {line}");
+    }
+    assert!(!merged.contains("pri#"), "fragmented: {merged:.120}");
+    // 带共同前缀的周期文本：补头后每行完整、不重复插入。
+    let complete = format!("好的，代码如下：\n\n{fenced}");
+    let missing = format!("好的，代码如下：\n\n{}", lines[2..].join("\n"));
+    let merged = merge_reply_texts(&missing, &complete);
+    for line in &lines {
+      assert!(merged.contains(line.as_str()), "line lost: {line}");
+    }
+    assert!(!merged.contains("pri#"), "fragmented: {merged:.120}");
   }
 }

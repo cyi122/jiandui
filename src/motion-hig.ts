@@ -36,6 +36,18 @@ export function shouldDismissSheet(dy: number, velocityPxPerMs: number): boolean
   return dy >= 32 && velocityPxPerMs >= 0.55;
 }
 
+/**
+ * 边缘返回方向锁（累计位移判定）：起手稍斜先等待不放弃，
+ * 横向占优才锁定；只有明显竖滚才放弃。旧判定首帧要求
+ * mx > |my|×1.4，消息区起手带竖向分量就整段作废（真机实锤）。
+ */
+export function decideEdgeLock(mx: number, my: number): "wait" | "lock" | "abandon" {
+  if (mx >= 12 && mx >= Math.abs(my) * 0.7) return "lock";
+  if (mx < -16) return "abandon";
+  if (Math.abs(my) >= 28 && Math.abs(my) > Math.max(mx, 0) * 2) return "abandon";
+  return "wait";
+}
+
 /** 边缘左滑返回判定：过 80px，或快速甩动。 */
 export function shouldCompleteEdgeBack(dx: number, velocityPxPerMs: number): boolean {
   if (dx >= 80) return true;
@@ -281,12 +293,17 @@ export function attachSheetDrag(root: HTMLElement, onDismiss: () => void): void 
   const overlay = card?.closest<HTMLElement>(".inline-modal");
   if (!card || !overlay || card.dataset.higSheetDrag === "1") return;
   card.dataset.higSheetDrag = "1";
-  card.addEventListener("pointerdown", (ev) => {
+  // 抓手必须是真实元素且 CSS 预先 touch-action:none：浏览器在
+  // 手势开始时就按 touch-action 决定归属，pointerdown 后再改
+  // 已太晚，竖拖会被判为滚动、pointercancel（真机实锤）。
+  const grabber = document.createElement("div");
+  grabber.className = "hig-sheet-grabber";
+  grabber.setAttribute("aria-hidden", "true");
+  card.prepend(grabber);
+  grabber.addEventListener("pointerdown", (ev) => {
     if (ev.pointerType === "mouse" && ev.button !== 0) return;
-    const rect = card.getBoundingClientRect();
-    if (ev.clientY - rect.top > 36) return; // 只认抓手区，不抢内容滚动
     ev.preventDefault();
-    card.style.touchAction = "none";
+    try { grabber.setPointerCapture(ev.pointerId); } catch { /* 旧 WebView 无捕获也继续 */ }
     card.getAnimations?.().forEach((a) => a.cancel());
     const startY = ev.clientY;
     const samples: DragSample[] = [{ y: ev.clientY, t: ev.timeStamp }];
@@ -304,7 +321,6 @@ export function attachSheetDrag(root: HTMLElement, onDismiss: () => void): void 
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
-      card.style.touchAction = "";
       if (!dragging) return;
       samples.push({ y: e.clientY, t: e.timeStamp });
       const v = velocity(samples);
@@ -340,18 +356,22 @@ export function attachSheetDrag(root: HTMLElement, onDismiss: () => void): void 
 }
 
 /**
- * 边缘左滑返回（HIG interactive pop）：左边缘 24px 起手、
+ * 边缘左滑返回（HIG interactive pop）：左边缘 32px 起手、
  * 方向锁定后跟手位移整个会话页；过阈值/甩动完成返回，
  * 否则回弹。返回按钮保留作替代入口。
  */
-export function attachEdgeBack(root: HTMLElement, onBack: () => void): void {
-  const shell = root.querySelector<HTMLElement>(".mobile-shell");
+export function attachEdgeBack(
+  root: HTMLElement,
+  onBack: () => void,
+  targetSelector = ".mobile-shell"
+): void {
+  const shell = root.querySelector<HTMLElement>(targetSelector);
   if (!shell || shell.dataset.higEdgeBack === "1") return;
   shell.dataset.higEdgeBack = "1";
   shell.addEventListener(
     "pointerdown",
     (ev) => {
-      if (ev.clientX > 24) return;
+      if (ev.clientX > 32) return;
       if ((ev.target as HTMLElement | null)?.closest("input, textarea, select")) return;
       const startX = ev.clientX;
       const startY = ev.clientY;
@@ -362,14 +382,17 @@ export function attachEdgeBack(root: HTMLElement, onBack: () => void): void {
         const mx = e.clientX - startX;
         const my = e.clientY - startY;
         if (locked === null) {
-          if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
-          locked = mx > Math.abs(my) * 1.4;
-          if (!locked) {
+          const decision = decideEdgeLock(mx, my);
+          if (decision === "wait") return;
+          if (decision === "abandon") {
             cleanup();
             return;
           }
+          locked = true;
+          e.preventDefault();
           shell.getAnimations?.().forEach((a) => a.cancel());
           shell.style.boxShadow = "-12px 0 32px rgba(0, 0, 0, 0.18)";
+          shell.style.userSelect = "none";
         }
         dx = Math.max(0, mx);
         samples.push({ y: e.clientX, t: e.timeStamp });
@@ -401,6 +424,7 @@ export function attachEdgeBack(root: HTMLElement, onBack: () => void): void {
         } else {
           shell.style.transform = "";
           shell.style.boxShadow = "";
+          shell.style.userSelect = "";
           animateEl(
             shell,
             [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }],
@@ -408,7 +432,7 @@ export function attachEdgeBack(root: HTMLElement, onBack: () => void): void {
           );
         }
       };
-      window.addEventListener("pointermove", move, { passive: true });
+      window.addEventListener("pointermove", move, { passive: false });
       window.addEventListener("pointerup", up);
       window.addEventListener("pointercancel", up);
     },
