@@ -52,10 +52,26 @@ import {
   resolveDynamicChatFilter,
 } from "./chat-filter-pills";
 import {
-  deriveGroupTaskBoard,
-  normalizeTaskBoardScale,
-  stepTaskBoardScale,
-} from "./group-task-board";
+  attentionForAccount,
+  attentionFromMessages,
+  compareChatAttention,
+  type ChatAttention,
+} from "./needs-you-sort";
+import {
+  canRenderMarkdownIncrementally,
+  localRegionIntervalMs,
+  stableMarkdownPrefixEnd,
+  streamPaintIntervalMs,
+  updatePaintCostEma,
+} from "./stream-paint";
+import {
+  attachEdgeBack,
+  attachSheetDrag,
+  captureChatRowPositions,
+  decideNavTransition,
+  playListFlip,
+  playNavTransition,
+} from "./motion-hig";
 
 // 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
 // 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
@@ -2824,14 +2840,6 @@ let mobileMessagesQuery = "";
 // 主界面搜索栏默认隐藏，下拉列表才露出（iOS 信息式）；有关键词时常显。
 let mobileMessagesSearchRevealed = false;
 let mobileGroupToolsOpen = false;
-// 任务看板：展开状态按群记（未手动切换时，有进行中/待处理自动展开）；
-// 缩放档位全局一份并落盘，两端共用。
-const groupTaskBoardOpen = new Map<string, boolean>();
-const TASK_BOARD_SCALE_KEY = "maam.groupTaskBoardScale";
-let groupTaskBoardScale = 1;
-try {
-  groupTaskBoardScale = normalizeTaskBoardScale(localStorage.getItem(TASK_BOARD_SCALE_KEY));
-} catch {}
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
@@ -3318,7 +3326,9 @@ let groupControlsGroupId = "";
 // 刚建好的群 id：只在首次建群进入时把控制面板弹出来，
 // 之后默认收起、手动打开（见 groupControlsOpenOnEnter）。
 let justCreatedGroupId: string | null = null;
-// 消息列表始终手动顺序：长按拖动排定，不随新消息跳动（固定/最近切换已移除）。
+// 消息列表手动顺序为底：长按拖动排定（固定/最近切换已移除）。
+// 例外是「谁需要你」置顶：等批准/需登录/失败的会话排最前，其次回复中，
+// 其余保持手动顺序；状态解除后自动回到手动位置（见 needs-you-sort.ts）。
 type DesktopChatSortMode = "manual" | "recent";
 function loadDesktopChatOrder(): string[] {
   try {
@@ -3335,8 +3345,27 @@ function saveDesktopChatOrder(order: string[]): void {
   } catch {}
 }
 
+/** 「谁需要你」红色原因标签：说明这行为什么被自动排到最前。普通/进行中不挂。 */
+function needsYouTagHtml(attention: ChatAttention): string {
+  if (attention.tier !== 0) return "";
+  const label =
+    attention.reason === "approval"
+      ? t("待确认")
+      : attention.reason === "error"
+        ? t("失败")
+        : t("需登录");
+  return `<span class="wx-brand-tag needs-you">${escapeHtml(label)}</span>`;
+}
+
 function sortChatEntries<
-  T extends { id: string; pinned: boolean; orderRank: number; timeMs: number; activityMs: number }
+  T extends {
+    id: string;
+    pinned: boolean;
+    orderRank: number;
+    timeMs: number;
+    activityMs: number;
+    attention: ChatAttention;
+  }
 >(entries: T[]): void {
   const orderIndexMap = new Map<string, number>();
   desktopChatOrder.forEach((entryId, idx) => orderIndexMap.set(entryId, idx));
@@ -3351,6 +3380,8 @@ function sortChatEntries<
     return 0;
   };
   entries.sort((a, b) => {
+    const attentionDiff = compareChatAttention(a.attention, b.attention);
+    if (attentionDiff !== 0) return attentionDiff;
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     if (a.pinned) return compareManual(a, b);
     if (desktopChatSortMode === "recent") {
@@ -4718,12 +4749,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     orderRank: number;
     timeMs: number;
     activityMs: number;
+    attention: ChatAttention;
     html: string;
   };
 
   const entries: ChatEntry[] = [];
-  const canDragChatRow = (isPinned: boolean) =>
-    !q && (isPinned || desktopChatSortMode === "manual");
+  // 自动置顶（需要你/进行中）的行不参与手动拖拽，避免把临时顺序写进手动顺序。
+  const canDragChatRow = (isPinned: boolean, attention: ChatAttention) =>
+    !q && attention.tier === 2 && (isPinned || desktopChatSortMode === "manual");
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
@@ -4748,6 +4781,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       : t("{0} 个 AI 成员 · 点击进入协同", g.members.length);
     const active = viewMode === "groups" && state.activeGroupId === g.id;
     const needsAuth = groupHasNeedsAuth(g);
+    const attention = attentionFromMessages(g.messages);
     const id = `group:${g.id}`;
     const pinned = desktopPinnedIds.has(id);
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
@@ -4760,8 +4794,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 0,
       timeMs: lastTs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}" ${canDragChatRow(pinned, attention) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -4770,6 +4805,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
+              ${needsYouTagHtml(attention)}
               <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
             </div>
             <div class="wx-chat-sub">
@@ -4826,6 +4862,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
     const activityMs = lastDirect?.createdAtMs ?? 0;
+    const attention = attentionForAccount(directChat?.messages ?? [], presence.state);
 
     entries.push({
       id,
@@ -4834,8 +4871,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 1,
       timeMs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}" ${canDragChatRow(pinned, attention) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${renderWxAvatarInner(acc, acc.alias)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
@@ -4844,6 +4882,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              ${needsYouTagHtml(attention)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -4888,6 +4927,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
     const activityMs = lastDirect?.createdAtMs ?? 0;
     const unread = getUnreadCount(unreadKeyForAccount(pid, ext.id));
+    const attention = attentionFromMessages(directChat?.messages ?? []);
 
     entries.push({
       id,
@@ -4896,8 +4936,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 2,
       timeMs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}" ${canDragChatRow(pinned, attention) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
             ${renderWxAvatarInner(undefined, ext.name, ext.kind)}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
@@ -4907,6 +4948,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${needsYouTagHtml(attention)}
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -11002,6 +11044,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     orderRank: number;
     timeMs: number;
     activityMs: number;
+    attention: ChatAttention;
     html: string;
   };
   const entries: ImEntry[] = [];
@@ -11041,6 +11084,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : t("{0} 位成员 · 点击开始群聊", g.members.length);
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
+    const attention = attentionFromMessages(g.messages);
     const id = `group:${g.id}`;
     const pinned = desktopPinnedIds.has(id);
     const activityMs = lastMsg?.createdAtMs ?? 0;
@@ -11051,8 +11095,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       orderRank: 0,
       timeMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -11061,6 +11106,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
+              ${needsYouTagHtml(attention)}
               ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -11122,6 +11168,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
+    const attention = attentionForAccount(directChat?.messages ?? [], presence.state);
     const id = `acc:${acc.providerId}:${acc.uuid}`;
     const pinned = desktopPinnedIds.has(id);
     const activityMs = lastMsg?.createdAtMs ?? 0;
@@ -11132,8 +11179,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       orderRank: 1,
       timeMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               return renderWxAvatarInner(acc, acc.alias);
@@ -11144,6 +11192,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              ${needsYouTagHtml(attention)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -11188,6 +11237,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         ? ext.model || ext.baseUrl || "OpenAI API"
         : `${ext.command} ${ext.args.join(" ")}`.trim() || t("本地 CLI");
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
+    const attention = attentionFromMessages(directChat?.messages ?? []);
     const id = `ext:${pid}:${ext.id}`;
     const pinned = desktopPinnedIds.has(id);
     const activityMs = lastMsg?.createdAtMs ?? 0;
@@ -11198,8 +11248,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       orderRank: 2,
       timeMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       activityMs,
+      attention,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
+        <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""} ${attention.tier === 0 ? "needs-you" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" data-chat-attention="${attention.tier}">
           <div class="wx-chat-avatar wx-ext-avatar">
             ${renderWxAvatarInner(undefined, ext.name, ext.kind)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : `<span class="wx-presence-dot online" title="${tHtml("在线可用")}"></span>`}
@@ -11208,6 +11259,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
               <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${needsYouTagHtml(attention)}
               ${renderExternalAgentLocationBadges(state, ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -11973,7 +12025,7 @@ function renderAiNoteActionsHtml(
             ${
               canOpen || canApprove || canUndo
                 ? `<div class="ai-note-action-ops">
-                    ${canApprove ? `<button class="mini-btn primary-text" data-ai-note-approve="${escapeHtml(act.id)}" data-ai-note-scope="${escapeHtml(scope)}" data-ai-note-target="${escapeHtml(targetId)}" data-ai-note-msg="${escapeHtml(msg.id)}" type="button">${tHtml("确认执行")}</button><button class="mini-btn" data-ai-note-reject="${escapeHtml(act.id)}" data-ai-note-scope="${escapeHtml(scope)}" data-ai-note-target="${escapeHtml(targetId)}" data-ai-note-msg="${escapeHtml(msg.id)}" type="button">${tHtml("忽略")}</button>` : ""}
+                    ${canApprove ? `<button class="btn approval-option-btn approval-option-btn-sm primary" data-ai-note-approve="${escapeHtml(act.id)}" data-ai-note-scope="${escapeHtml(scope)}" data-ai-note-target="${escapeHtml(targetId)}" data-ai-note-msg="${escapeHtml(msg.id)}" type="button">${tHtml("确认执行")}</button><button class="btn approval-option-btn approval-option-btn-sm" data-ai-note-reject="${escapeHtml(act.id)}" data-ai-note-scope="${escapeHtml(scope)}" data-ai-note-target="${escapeHtml(targetId)}" data-ai-note-msg="${escapeHtml(msg.id)}" type="button">${tHtml("忽略")}</button>` : ""}
                     ${canOpen ? `<button class="mini-btn" data-ai-note-open="${escapeHtml(act.noteId!)}" type="button">${canApprove ? tHtml("查看原笔记") : tHtml("打开笔记")}</button>` : ""}
                     ${canUndo ? `<button class="mini-btn warn-text" data-ai-note-undo="${escapeHtml(act.id)}" data-ai-note-scope="${escapeHtml(scope)}" data-ai-note-target="${escapeHtml(targetId)}" data-ai-note-msg="${escapeHtml(msg.id)}" type="button">${tHtml("撤销")}</button>` : ""}
                   </div>`
@@ -12072,7 +12124,7 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
       <div class="group-msg-col">
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
         <div class="group-bubble ${role}${bubbleSegmentsOf(content) ? " has-bubble-segments" : ""}">
-          ${renderBubbleSegmentsHtml(content || message.error || "", [])}
+          ${renderBubbleSegmentsHtml(content || message.error || "", [], true, false, message.role !== "user")}
           ${renderMessageMediaHtml(message.media ?? [])}
         </div>
       </div>
@@ -12222,11 +12274,11 @@ return (
                       ${msg.pendingApproval.options
                         .map(
                           (opt) =>
-                            `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
+                            `<button class="btn approval-option-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
                         )
                         .join("")}
-                      ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
                     </div>
+                    ${cfg.canSwitchWebView ? `<button class="approval-alt-link direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
                   </div>`
                 : "";
             const errHtml =
@@ -13414,6 +13466,38 @@ function humanizeToolBlocks(text: string): string {
   });
 }
 
+// 过程折叠行展开状态：全量 render/流式重绘会换 DOM，不记
+// 状态用户点开的步骤下一帧就收回去。按内容键记录，渲染后恢复。
+const openProcessKeys = new Set<string>();
+document.addEventListener(
+  "toggle",
+  (ev) => {
+    const el = ev.target as HTMLElement | null;
+    if (!(el instanceof HTMLDetailsElement) || !el.classList.contains("md-process")) return;
+    const key = el.dataset.processKey;
+    if (!key) return;
+    if (el.open) {
+      openProcessKeys.add(key);
+      while (openProcessKeys.size > 200) {
+        const oldest = openProcessKeys.values().next().value;
+        if (oldest === undefined) break;
+        openProcessKeys.delete(oldest);
+      }
+    } else {
+      openProcessKeys.delete(key);
+    }
+  },
+  true
+);
+function restoreOpenProcessRows(root: ParentNode = document): void {
+  if (openProcessKeys.size === 0) return;
+  root
+    .querySelectorAll<HTMLDetailsElement>("details.md-process[data-process-key]")
+    .forEach((el) => {
+      if (el.dataset.processKey && openProcessKeys.has(el.dataset.processKey)) el.open = true;
+    });
+}
+
 const MD_RENDER_CACHE_MAX_ENTRIES = 400;
 const MD_RENDER_CACHE_MAX_CHARS = 4_000_000;
 const mdRenderCache = new Map<string, string>();
@@ -13422,19 +13506,21 @@ let mdRenderCacheChars = 0;
 function renderMessageTextWithMentions(
   content: string,
   memberAliases: string[],
-  cache = true
+  cache = true,
+  foldProcess = false,
+  streaming = false
 ): string {
   if (!cache || content.length < 40) {
-    return renderMessageTextWithMentionsUncached(content, memberAliases);
+    return renderMessageTextWithMentionsUncached(content, memberAliases, foldProcess, streaming);
   }
-  const key = `${getLanguage()}\u0001${memberAliases.join("\u0001")}\u0002${content}`;
+  const key = `${getLanguage()}\u0001${foldProcess ? "fold" : "plain"}\u0001${memberAliases.join("\u0001")}\u0002${content}`;
   const hit = mdRenderCache.get(key);
   if (hit !== undefined) {
     mdRenderCache.delete(key);
     mdRenderCache.set(key, hit);
     return hit;
   }
-  const html = renderMessageTextWithMentionsUncached(content, memberAliases);
+  const html = renderMessageTextWithMentionsUncached(content, memberAliases, foldProcess, streaming);
   mdRenderCache.set(key, html);
   mdRenderCacheChars += key.length + html.length;
   while (
@@ -13449,13 +13535,26 @@ function renderMessageTextWithMentions(
   return html;
 }
 
-function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
+function renderMessageTextWithMentionsUncached(
+  content: string,
+  memberAliases: string[],
+  foldProcess = false,
+  streaming = false
+): string {
   const html = renderMarkdownHtml(content, {
     renderPlain: (text) => renderPlainTextWithMentions(text, memberAliases),
     copyCodeLabel: t("复制代码"),
     toolLabel: (kind, intent) => {
       const label = kind === "desktop" ? t("操控电脑") : t("操控手机");
       return intent ? `[${label}：${intent}]` : `[${label}]`;
+    },
+    foldProcess,
+    streaming,
+    processLabel: (kind, detail) =>
+      kind === "thinking" ? t("思考过程") : t("代码 · {0} 行", detail),
+    toolStepLabel: (kind, intent) => {
+      const label = kind === "desktop" ? t("操控电脑") : t("操控手机");
+      return intent ? `${label} · ${intent}` : label;
     },
   });
   return html || renderPlainTextWithMentions(stripBubbleMarkers(content), memberAliases);
@@ -13476,16 +13575,17 @@ function renderBubbleSegmentsHtml(
   content: string,
   memberAliases: string[],
   cache = true,
-  streaming = false
+  streaming = false,
+  foldProcess = true
 ): string {
   const segments = bubbleSegmentsOf(content, streaming);
   if (!segments) {
-    return `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content, memberAliases, cache)}</div>`;
+    return `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content, memberAliases, cache, foldProcess, streaming)}</div>`;
   }
   return segments
     .map((seg) =>
       seg
-        ? `<div class="group-msg-text md-rendered bubble-segment">${renderMessageTextWithMentions(seg, memberAliases, cache)}</div>`
+        ? `<div class="group-msg-text md-rendered bubble-segment">${renderMessageTextWithMentions(seg, memberAliases, cache, foldProcess, streaming)}</div>`
         : `<div class="group-msg-text md-rendered bubble-segment"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>`
     )
     .join("");
@@ -13878,13 +13978,17 @@ function renderGroupMessagesHtml(
             );
             const isRunningMsg =
               msg.status === "streaming" || msg.status === "sending" || msg.status === "queued";
-            const plainText = stripBubbleMarkers(
+            // 预览同样人话化工具块：一行收纳不许露工具 JSON 原文。
+            const plainText = humanizeToolBlocks(
               displayGroupContent.length > 400
                 ? isRunningMsg
                   ? displayGroupContent.slice(-400)
                   : displayGroupContent.slice(0, 400)
                 : displayGroupContent
-            ).replace(/\s+/g, " ").trim();
+            )
+              .replace(/<\/?think(?:ing)?>/gi, " ")
+              .replace(/\s+/g, " ")
+              .trim();
             const collapsible =
               (msg.status === "done" || isRunningMsg) &&
               !isCommanderMsg &&
@@ -13960,11 +14064,11 @@ function renderGroupMessagesHtml(
                           ${ap.options
                             .map(
                               (opt) =>
-                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                                `<button class="btn approval-option-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
                             )
                             .join("")}
-                          ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
                         </div>
+                        ${senderKey && !meta?.isExternal ? `<button class="approval-alt-link" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
                       </div>
                     `;
                   })()
@@ -14025,87 +14129,6 @@ function renderGroupMessagesHtml(
             `;
           })
           .join(""));
-}
-
-// 任务看板（群聊顶部一条）：本轮每位成员一张卡——谁在做/状态/回执摘要，
-// 失败·待确认·需登录标红排最前；点卡定位到对应消息。展开/收起 +
-// 缩放（-/+ 调卡片整体大小，落盘）。数据从消息推导，无后端新字段。
-function renderGroupTaskBoardHtml(state: ManagerSnapshot, activeGroup: GroupChatRecord): string {
-  const board = deriveGroupTaskBoard(activeGroup.messages, activeGroup.members);
-  const isMobile = isMobilePlatform(state.platform);
-  const manualOpen = groupTaskBoardOpen.get(activeGroup.id);
-  const open = manualOpen ?? (board.running > 0 || board.attention > 0);
-  const viewState = groupMsgViewState(activeGroup.id);
-  const statusLabel = (msg: GroupChatMessage): string =>
-    msg.status === "queued"
-      ? t("候场中")
-      : msg.status === "sending"
-        ? t("思考中…")
-        : msg.status === "streaming"
-          ? msg.task?.awaitDispatch
-            ? t("等待派单")
-            : t("输入中…")
-          : msg.status === "waiting_approval"
-            ? t("待你确认")
-            : msg.status === "needs_auth"
-              ? t("需重新登录")
-              : msg.status === "error"
-                ? msg.task?.submissionUnconfirmed
-                  ? t("提交待确认")
-                  : t("发送受阻")
-                : t("已完成");
-  const cardsHtml = board.cards
-    .map((card) => {
-      const msg = card.message;
-      const meta = resolveMemberMeta(state, card.sender);
-      const name = resolveGroupMessageSenderName(state, msg);
-      const plain = stripBubbleMarkers(msg.content).replace(/\s+/g, " ").trim();
-      const snippet =
-        msg.status === "error" && msg.error
-          ? friendlyApiError(msg.error)
-          : plain
-            ? plain.slice(0, 90)
-            : card.bucket === "running"
-              ? t("等待回复…")
-              : t("暂无回执内容");
-      return `
-        <button class="task-board-card is-${card.bucket}" data-task-board-msg-id="${escapeHtml(msg.id)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" title="${tHtml("定位到这条消息")}">
-          <span class="task-board-card-head">
-            ${renderMemberAvatarNode(state, meta.acc, name, "mini", meta.ext?.kind)}
-            <span class="task-board-card-name">${escapeHtml(name)}</span>
-            ${msg.stageLabel ? `<span class="task-board-card-stage">${escapeHtml(msg.stageLabel)}</span>` : ""}
-            <span class="task-board-card-status">${escapeHtml(statusLabel(msg))}</span>
-          </span>
-          <span class="task-board-card-snippet">${escapeHtml(snippet)}</span>
-        </button>`;
-    })
-    .join("");
-  const summaryParts = [
-    board.attention > 0 ? t("待处理 {0}", board.attention) : "",
-    board.running > 0 ? t("进行中 {0}", board.running) : "",
-    board.done > 0 ? t("已完成 {0}", board.done) : "",
-  ].filter(Boolean);
-  return `
-    <section class="group-task-board ${open ? "is-open" : "is-closed"} ${board.attention > 0 ? "has-attention" : ""}" style="--task-board-scale:${groupTaskBoardScale}" aria-label="${tHtml("任务看板")}">
-      <div class="task-board-bar">
-        <button class="task-board-toggle" data-task-board-toggle="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-expanded="${open}">
-          <span class="task-board-title">${tHtml("任务看板")}</span>
-          <span class="task-board-summary">${escapeHtml(summaryParts.length > 0 ? summaryParts.join(" · ") : t("暂无任务，发一条指令开始派活"))}</span>
-          <span class="task-board-chevron" aria-hidden="true">${open ? "▾" : "▸"}</span>
-        </button>
-        <span class="task-board-zoom" role="group" aria-label="${tHtml("看板缩放")}">
-          <button data-task-board-zoom="-1" type="button" title="${tHtml("缩小看板")}" aria-label="${tHtml("缩小看板")}">−</button>
-          <button data-task-board-zoom="1" type="button" title="${tHtml("放大看板")}" aria-label="${tHtml("放大看板")}">＋</button>
-        </span>
-        ${
-          isMobile
-            ? `<button class="group-filter-expand-btn task-board-expand-all" data-group-expand-all="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-pressed="${viewState.expandAll}">${viewState.expandAll ? tHtml("全部收起") : tHtml("全部展开")}</button>`
-            : ""
-        }
-      </div>
-      ${open ? `<div class="task-board-cards">${cardsHtml || `<div class="task-board-empty">${tHtml("本轮还没有成员任务")}</div>`}</div>` : ""}
-    </section>
-  `;
 }
 
 function renderGroupRightStage(state: ManagerSnapshot): string {
@@ -14258,7 +14281,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeFilterEntry = groupViewState.filter
     ? memberEntries.find((m) => sameAccountKey(m.key, groupViewState.filter!))
     : undefined;
-  const groupFilterBarHtml = isMobile && !activeFilterEntry ? "" : `
+  const groupFilterBarHtml = `
     <div class="group-filter-bar">
       ${
         !isMobile
@@ -14495,7 +14518,6 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
-      ${renderGroupTaskBoardHtml(state, activeGroup)}
       ${groupFilterBarHtml}
       <div class="group-messages-wrap">
         <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
@@ -14687,6 +14709,7 @@ const PRESERVED_INPUT_IDS = new Set([
   "pool-sub-url-input","pool-sub-filter-input","cmd-palette-input",
 ]);
 let lastRootHtml = "";
+let lastNavSignature: string | null = null; // 批 B HIG 页面过渡签名
 let preservedIdsMerged = false;
 function render(opts?: { background?: boolean; force?: boolean }): void {
   const root = document.querySelector<HTMLElement>("#app");
@@ -14821,9 +14844,44 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
   }
 
   if (nextRootHtml && nextRootHtml === lastRootHtml) return; // unchanged: skip DOM rebuild + rebind
+  // 批 B（HIG 空间逻辑）：重建前捕获旧页克隆（推进/返回视差垫底）
+  // 与会话行位置（排序 FLIP）；弹窗打开时不克隆，避免双份弹窗。
+  const navSignature = isMobile
+    ? showMobileGroupStage
+      ? `stage:${snapshot.activeGroupId ?? ""}`
+      : `tab:${mobileTab}`
+    : null;
+  const navKind = navSignature ? decideNavTransition(lastNavSignature, navSignature) : "none";
+  const prevRows = captureChatRowPositions(root);
+  let navClone: HTMLElement | null = null;
+  if (
+    (navKind === "push" || navKind === "pop") &&
+    modal.kind === "none" &&
+    !document.hidden
+  ) {
+    const oldShell = root.querySelector<HTMLElement>(".mobile-shell");
+    if (oldShell && !oldShell.querySelector(".inline-modal")) {
+      navClone = oldShell.cloneNode(true) as HTMLElement;
+      navClone.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
+    }
+  }
+  if (navSignature) lastNavSignature = navSignature;
   if (nextRootHtml) { root.innerHTML = nextRootHtml; lastRootHtml = nextRootHtml; }
+  if (navKind !== "none") playNavTransition(root, navClone, navKind);
+  playListFlip(root, prevRows.order, prevRows.top);
+  if (isMobile) {
+    attachSheetDrag(root, () => void closeCurrentModal());
+    if (showMobileGroupStage) {
+      attachEdgeBack(root, () => {
+        mobileGroupToolsOpen = false;
+        mobileGroupListOpen = true;
+        render({ force: true });
+      });
+    }
+  }
   if (!isMobile) { applyDesktopSidebarDom(false); syncDesktopLeftPaneWidthToBackend(false); }
   bindEvents(snapshot, provider);
+  restoreOpenProcessRows(root);
   if (!isMobilePlatform(snapshot.platform)) {
     if (!isLiquidPerfMode()) ensureGooFilter();
     attachLiquidLens(
@@ -14995,59 +15053,6 @@ function bindGroupMsgViewControls(scopeRoot: ParentNode): void {
         if (!gid) return;
         groupMsgViewState(gid).filter = null;
         rerenderPreservingScroll();
-      });
-    });
-  scopeRoot
-    .querySelectorAll<HTMLButtonElement>("[data-task-board-toggle]")
-    .forEach((btn) => {
-      bindOnce(btn, () => {
-        const gid = btn.dataset.groupId;
-        if (!gid) return;
-        const boardEl = btn.closest(".group-task-board");
-        groupTaskBoardOpen.set(gid, !(boardEl?.classList.contains("is-open") ?? false));
-        rerenderPreservingScroll();
-      });
-    });
-  scopeRoot
-    .querySelectorAll<HTMLButtonElement>("[data-task-board-zoom]")
-    .forEach((btn) => {
-      bindOnce(btn, () => {
-        const dir = btn.dataset.taskBoardZoom === "-1" ? -1 : 1;
-        groupTaskBoardScale = stepTaskBoardScale(groupTaskBoardScale, dir as 1 | -1);
-        try {
-          localStorage.setItem(TASK_BOARD_SCALE_KEY, String(groupTaskBoardScale));
-        } catch {}
-        // 缩放只改 CSS 变量，不重渲染、不打断滚动与手势。
-        document
-          .querySelectorAll<HTMLElement>(".group-task-board")
-          .forEach((el) => el.style.setProperty("--task-board-scale", String(groupTaskBoardScale)));
-      });
-    });
-  scopeRoot
-    .querySelectorAll<HTMLButtonElement>("[data-task-board-msg-id]")
-    .forEach((btn) => {
-      bindOnce(btn, () => {
-        const gid = btn.dataset.groupId;
-        const msgId = btn.dataset.taskBoardMsgId;
-        if (!gid || !msgId) return;
-        const locate = () => {
-          const el = document.querySelector<HTMLElement>(
-            `.group-messages [data-msg-id="${CSS.escape(msgId)}"]`
-          );
-          if (!el) return false;
-          el.scrollIntoView({ block: "center", behavior: "smooth" });
-          el.classList.add("task-board-flash");
-          window.setTimeout(() => el.classList.remove("task-board-flash"), 1600);
-          return true;
-        };
-        if (locate()) return;
-        // 被成员筛选挡住时先清筛选再定位。
-        const vs = groupMsgViewState(gid);
-        if (vs.filter) {
-          vs.filter = null;
-          rerenderPreservingScroll();
-          window.setTimeout(locate, 60);
-        }
       });
     });
   scopeRoot
@@ -16130,6 +16135,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!draggingChatEntryId) return;
       const targetId = row.dataset.chatEntryId;
       const targetPinned = row.dataset.chatPinned === "1";
+      // 自动置顶行（需要你/进行中）不是手动顺序的一部分，不作落点。
+      if (row.dataset.chatAttention && row.dataset.chatAttention !== "2") return;
       if (!targetId || targetId === draggingChatEntryId || targetPinned !== draggingChatEntryPinned) {
         return;
       }
@@ -16162,6 +16169,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const visibleIds = Array.from(
         document.querySelectorAll<HTMLElement>(".wx-chat-row[data-chat-entry-id]")
       )
+        .filter((el) => !el.dataset.chatAttention || el.dataset.chatAttention === "2")
         .map((el) => el.dataset.chatEntryId)
         .filter((x): x is string => Boolean(x));
 
@@ -21206,7 +21214,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
         if (dragChatId) {
           const allVisible = Array.from(dragParent.children)
-            .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
+            .filter(
+              (el): el is HTMLElement =>
+                el instanceof HTMLElement &&
+                Boolean(el.dataset.chatEntryId) &&
+                (!el.dataset.chatAttention || el.dataset.chatAttention === "2")
+            )
             .map((el) => el.dataset.chatEntryId || "")
             .filter(Boolean);
           const origVisible = dragOrigVisibleIds;
@@ -21267,6 +21280,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           // 整行长按拖动：点在行内按钮（置顶/上下移/编辑等）上时不触发
           if ((ev.target as HTMLElement | null)?.closest("button, a, input, select, textarea")) return;
           if (handle.dataset.chatEntryId && mobileMessagesQuery.trim()) return;
+          // 自动置顶行（需要你/进行中）不参与手动拖拽排序。
+          if (handle.dataset.chatAttention && handle.dataset.chatAttention !== "2") return;
           ev.stopPropagation();
           const chatId = handle.dataset.chatEntryId;
           if (chatId) {
@@ -21279,7 +21294,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             dragChatId = chatId;
             dragChatPinned = handle.dataset.chatPinned === "1";
             dragOrigVisibleIds = Array.from(parent.children)
-              .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
+              .filter(
+                (el): el is HTMLElement =>
+                  el instanceof HTMLElement &&
+                  Boolean(el.dataset.chatEntryId) &&
+                  (!el.dataset.chatAttention || el.dataset.chatAttention === "2")
+              )
               .map((el) => el.dataset.chatEntryId || "")
               .filter(Boolean);
           } else {
@@ -24334,24 +24354,76 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
-// 流式绘制节流：manager-stream-text 每事件都全量重解析整条消息
-// markdown + innerHTML 重建（内容越长单次越贵，O(n²)），群聊协议
-// 成员逐 token 时尤其卡。数据即时更新，DOM 绘制合并到 ~12fps，
-// 尾随 flush 保证停顿时最后一帧落地；done 后快照全量渲染兜底。
-const STREAM_PAINT_MIN_INTERVAL_MS = 120;
+// 流式绘制（批 A 流畅地基）：数据即时入仓，DOM 绘制按单次
+// 耗时自适应合并（快设备 32ms 约 31fps，绘制变贵退回 120ms
+// 上限，见 stream-paint.ts）；markdown 只重解析尾部未闭合段，
+// 稳定前缀 HTML 缓存延长（拼接等价性单测钉死），长回复不再
+// 每帧 O(n) 重解析；气泡段 DOM 复用，只有正在生长的尾段
+// 换 innerHTML。done 后快照全量渲染出最终版兜底。
 let lastSnapshotRenderMs = 0;
 let snapshotRenderTimer: number | null = null;
-const streamPaintSlots = new Map<
-  string,
-  {
-    lastPaintMs: number;
-    timer: number | null;
-    pending: { key: string; id: string; content: string } | null;
-  }
->();
+type StreamPaintSlot = {
+  lastPaintMs: number;
+  timer: number | null;
+  pending: { key: string; id: string; content: string } | null;
+  costEmaMs: number;
+  lastPaintedContent: string;
+  lastSegments: string[] | null;
+};
+const streamPaintSlots = new Map<string, StreamPaintSlot>();
 
-function paintStreamText(key: string, id: string, content: string): void {
+// 稳定前缀缓存：slotKey -> 已渲染前缀（原文 + HTML）。
+// 前缀只增不减（边界单调），延长时只解析新增闭合块。
+const streamPrefixCache = new Map<
+  string,
+  { aliasesKey: string; prefixText: string; prefixHtml: string }
+>();
+const STREAM_PREFIX_CACHE_MAX = 32;
+
+function renderStreamingSegmentHtml(
+  slotKey: string,
+  segment: string,
+  memberAliases: string[]
+): string {
+  if (segment.length < 400 || !canRenderMarkdownIncrementally(segment)) {
+    return renderMessageTextWithMentions(segment, memberAliases, false, true, true);
+  }
+  const boundary = stableMarkdownPrefixEnd(segment);
+  if (boundary <= 0) {
+    return renderMessageTextWithMentions(segment, memberAliases, false, true, true);
+  }
+  const aliasesKey = memberAliases.join("\u0001");
+  let entry = streamPrefixCache.get(slotKey);
+  if (
+    !entry ||
+    entry.aliasesKey !== aliasesKey ||
+    entry.prefixText.length > boundary ||
+    !segment.startsWith(entry.prefixText)
+  ) {
+    entry = {
+      aliasesKey,
+      prefixText: segment.slice(0, boundary),
+      prefixHtml: renderMessageTextWithMentions(segment.slice(0, boundary), memberAliases, false, true, true),
+    };
+    streamPrefixCache.delete(slotKey);
+    streamPrefixCache.set(slotKey, entry);
+    while (streamPrefixCache.size > STREAM_PREFIX_CACHE_MAX) {
+      const oldest = streamPrefixCache.keys().next().value;
+      if (oldest === undefined) break;
+      streamPrefixCache.delete(oldest);
+    }
+  } else if (entry.prefixText.length < boundary) {
+    const chunk = segment.slice(entry.prefixText.length, boundary);
+    entry.prefixHtml += renderMessageTextWithMentions(chunk, memberAliases, false, true, true);
+    entry.prefixText = segment.slice(0, boundary);
+  }
+  const tailHtml = renderMessageTextWithMentions(segment.slice(boundary), memberAliases, false, true, true);
+  return entry.prefixHtml + tailHtml;
+}
+
+function paintStreamText(slotKey: string, key: string, id: string, content: string): void {
   if (!snapshot) return;
+  const slot = streamPaintSlots.get(slotKey);
   const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
   const chat = group
     ? undefined
@@ -24361,8 +24433,14 @@ function paintStreamText(key: string, id: string, content: string): void {
   const message =
     (group ?? chat)?.messages.find((entry) => entry.id === id) ??
     chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
-  // 已结束的消息由快照全量渲染出最终版，迟到的流式帧不许覆盖。
-  if (!message || message.status !== "streaming") return;
+  // 已结束的消息由快照全量渲染出最终版，迟到的流式帧不许覆盖；
+  // 顺手清掉该消息的绘制槽与前缀缓存，不无限攒。
+  if (!message || message.status !== "streaming") {
+    streamPaintSlots.delete(slotKey);
+    streamPrefixCache.delete(slotKey);
+    return;
+  }
+  if (slot && slot.lastPaintedContent === content) return;
   const container = document.querySelector<HTMLElement>(
     `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
   );
@@ -24383,6 +24461,7 @@ function paintStreamText(key: string, id: string, content: string): void {
     if (plain) {
       preview.textContent = plain.length > 180 ? `…${plain.slice(-180)}` : plain;
     }
+    if (slot) slot.lastPaintedContent = content;
     if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
     return;
   }
@@ -24397,19 +24476,54 @@ function paintStreamText(key: string, id: string, content: string): void {
     } else rerenderPreservingScroll(true);
     return;
   }
-  // 全部段 div 一起换：旧逻辑只写第一个 .group-msg-text，全量
-  // 渲染已拆出的后续段残留，全文+尾段重复显示。流式拆分口径：
-  // 标记一出现就拆，后续正文进新气泡。
-  const tpl = document.createElement("template");
-  tpl.innerHTML = renderBubbleSegmentsHtml(
-    content,
-    group ? computeGroupMemberAliasesForRender(snapshot, group) : [],
-    false,
-    true
-  );
-  bubble.classList.toggle("has-bubble-segments", tpl.content.children.length > 1);
-  bodies[0].before(tpl.content);
-  for (const el of bodies) el.remove();
+  const aliases = group ? computeGroupMemberAliasesForRender(snapshot, group) : [];
+  const segments = bubbleSegmentsOf(content, true);
+  if (!segments) {
+    // 单段：复用现有段节点，只换内部 HTML（增量解析）。
+    const html = renderStreamingSegmentHtml(slotKey, content, aliases);
+    bubble.classList.remove("has-bubble-segments");
+    if (bodies.length === 1) {
+      bodies[0].classList.remove("bubble-segment");
+      bodies[0].innerHTML = html;
+    } else {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = `<div class="group-msg-text md-rendered">${html}</div>`;
+      bodies[0].before(tpl.content);
+      for (const el of bodies) el.remove();
+    }
+    if (slot) {
+      slot.lastPaintedContent = content;
+      slot.lastSegments = null;
+    }
+  } else if (
+    slot &&
+    slot.lastSegments &&
+    slot.lastSegments.length === segments.length &&
+    bodies.length === segments.length &&
+    slot.lastSegments.slice(0, -1).every((seg, i) => seg === segments[i])
+  ) {
+    // 多段且段数未变、已闭合段未变：只更新正在生长的尾段，
+    // 前面的段 DOM 不动（图片/选区/布局都不受扰）。
+    const tail = segments[segments.length - 1];
+    bodies[bodies.length - 1].innerHTML = tail
+      ? renderStreamingSegmentHtml(slotKey, tail, aliases)
+      : `<span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
+    slot.lastPaintedContent = content;
+    slot.lastSegments = segments;
+  } else {
+    // 段数变化（新标记出现）：整组段一起换。旧逻辑只写第一个
+    // .group-msg-text 会残留后续段重复显示，这里保持全换口径。
+    const tpl = document.createElement("template");
+    tpl.innerHTML = renderBubbleSegmentsHtml(content, aliases, false, true);
+    bubble.classList.toggle("has-bubble-segments", tpl.content.children.length > 1);
+    bodies[0].before(tpl.content);
+    for (const el of bodies) el.remove();
+    if (slot) {
+      slot.lastPaintedContent = content;
+      slot.lastSegments = segments;
+    }
+  }
+  restoreOpenProcessRows(bubble);
   if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
 }
 
@@ -24417,22 +24531,25 @@ let streamPaintRafId: number | null = null;
 function flushStreamPaintFrame(): void {
   streamPaintRafId = null;
   const now = performance.now();
-  for (const slot of streamPaintSlots.values()) {
+  for (const [slotKey, slot] of streamPaintSlots) {
     if (!slot.pending) continue;
-    if (now - slot.lastPaintMs < STREAM_PAINT_MIN_INTERVAL_MS) {
-      // 未到 120ms 合并窗口：留待定时器再排一帧。
+    const intervalMs = streamPaintIntervalMs(slot.costEmaMs);
+    if (now - slot.lastPaintMs < intervalMs) {
+      // 未到合并窗口：留待定时器再排一帧。
       if (slot.timer === null) {
         slot.timer = window.setTimeout(() => {
           slot.timer = null;
           requestStreamPaintFrame();
-        }, STREAM_PAINT_MIN_INTERVAL_MS - (now - slot.lastPaintMs));
+        }, intervalMs - (now - slot.lastPaintMs));
       }
       continue;
     }
     slot.lastPaintMs = now;
     const pending = slot.pending;
     slot.pending = null;
-    paintStreamText(pending.key, pending.id, pending.content);
+    const startedMs = performance.now();
+    paintStreamText(slotKey, pending.key, pending.id, pending.content);
+    slot.costEmaMs = updatePaintCostEma(slot.costEmaMs, performance.now() - startedMs);
   }
 }
 function requestStreamPaintFrame(): void {
@@ -24444,7 +24561,14 @@ function scheduleStreamPaint(key: string, id: string, content: string): void {
   const slotKey = `${key}\u0001${id}`;
   let slot = streamPaintSlots.get(slotKey);
   if (!slot) {
-    slot = { lastPaintMs: 0, timer: null, pending: null };
+    slot = {
+      lastPaintMs: 0,
+      timer: null,
+      pending: null,
+      costEmaMs: 0,
+      lastPaintedContent: "",
+      lastSegments: null,
+    };
     streamPaintSlots.set(slotKey, slot);
   }
   slot.pending = { key, id, content };
@@ -24452,15 +24576,27 @@ function scheduleStreamPaint(key: string, id: string, content: string): void {
   requestStreamPaintFrame();
 }
 
-// 局部消息区更新 120ms 合并：首帧立即、窗口内后续合并尾随一帧。
+// 局部消息区更新：首帧立即、窗口内后续合并尾随一帧，窗口按
+// 单次更新耗时自适应（50–200ms）。更新本身走 keyed reconcile，
+// 未变化的消息节点不重建。
 let localRegionLastMs = 0;
 let localRegionTimer: number | null = null;
 let localRegionPending: (() => void) | null = null;
+let localRegionCostEmaMs = 0;
+function runLocalRegionUpdate(update: () => void): void {
+  const startedMs = performance.now();
+  update();
+  localRegionCostEmaMs = updatePaintCostEma(
+    localRegionCostEmaMs,
+    performance.now() - startedMs
+  );
+}
 function scheduleLocalRegionUpdate(update: () => void): void {
   const now = performance.now();
-  if (now - localRegionLastMs >= 120 && localRegionTimer === null) {
+  const intervalMs = localRegionIntervalMs(localRegionCostEmaMs);
+  if (now - localRegionLastMs >= intervalMs && localRegionTimer === null) {
     localRegionLastMs = now;
-    update();
+    runLocalRegionUpdate(update);
     return;
   }
   localRegionPending = update;
@@ -24470,41 +24606,97 @@ function scheduleLocalRegionUpdate(update: () => void): void {
       localRegionLastMs = performance.now();
       const pending = localRegionPending;
       localRegionPending = null;
-      pending?.();
-    }, 120 - (now - localRegionLastMs));
+      if (pending) runLocalRegionUpdate(pending);
+    }, Math.max(0, intervalMs - (now - localRegionLastMs)));
   }
+}
+
+// 消息区 keyed reconcile（批 A 局部渲染推广）：新 HTML 先进
+// template，按 data-msg-id（分隔线/空状态按类名+文案）对齐
+// 旧子节点；生成 HTML 未变的行直接复用旧 DOM（图片不重载、
+// 选区/滚动不跳、已绑事件不丢），只有变化/新增行换新节点。
+// keepMsgIds 内的行（流式中，局部绘制比快照新）无条件保留。
+const regionRowHtmlCache = new WeakMap<HTMLElement, Map<string, string>>();
+function reconcileRegionChildren(
+  container: HTMLElement,
+  html: string,
+  keepMsgIds: ReadonlySet<string> = new Set()
+): void {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  const nextChildren = Array.from(tpl.content.children) as HTMLElement[];
+  const keyOf = (el: HTMLElement, seen: Map<string, number>): string => {
+    const msgId = el.dataset.msgId;
+    const base = msgId
+      ? `msg:${msgId}`
+      : `${el.className}|${(el.textContent ?? "").trim().slice(0, 40)}`;
+    const nth = seen.get(base) ?? 0;
+    seen.set(base, nth + 1);
+    return nth === 0 ? base : `${base}#${nth}`;
+  };
+  const oldSeen = new Map<string, number>();
+  const oldByKey = new Map<string, HTMLElement>();
+  for (const child of Array.from(container.children) as HTMLElement[]) {
+    oldByKey.set(keyOf(child, oldSeen), child);
+  }
+  const prevHtmlByKey = regionRowHtmlCache.get(container) ?? new Map<string, string>();
+  const nextHtmlByKey = new Map<string, string>();
+  const nextSeen = new Map<string, number>();
+  const desired: HTMLElement[] = [];
+  for (const next of nextChildren) {
+    const key = keyOf(next, nextSeen);
+    const nextHtml = next.outerHTML;
+    nextHtmlByKey.set(key, nextHtml);
+    const old = oldByKey.get(key);
+    const msgId = next.dataset.msgId;
+    if (
+      old &&
+      ((msgId && keepMsgIds.has(msgId)) ||
+        prevHtmlByKey.get(key) === nextHtml ||
+        (!prevHtmlByKey.has(key) && old.outerHTML === nextHtml))
+    ) {
+      desired.push(old);
+    } else {
+      desired.push(next);
+    }
+  }
+  const desiredSet = new Set(desired);
+  for (const child of Array.from(container.childNodes)) {
+    if (!(child instanceof HTMLElement) || !desiredSet.has(child)) child.remove();
+  }
+  for (const el of desired) container.appendChild(el);
+  regionRowHtmlCache.set(container, nextHtmlByKey);
 }
 
 // 快照 diff：变化仅 streaming content 时跳过 DOM 全量重建
 // （paintStreamText 局部绘制已覆盖），状态/成员/通知等任何
-// 其他变化照常渲染。
+// 其他变化照常渲染。深比较忽略 streaming 消息的 content，
+// 不再把整份快照 JSON.stringify 两遍（消息越长越贵）。
 function snapshotsDifferOnlyStreamingContent(
   prev: ManagerSnapshot,
   next: ManagerSnapshot
 ): boolean {
-  try {
-    const stripStreaming = (snap: ManagerSnapshot): ManagerSnapshot => ({
-      ...snap,
-      groupChats: snap.groupChats.map((g) => ({
-        ...g,
-        messages: g.messages.map((m) =>
-          m.status === "streaming" ? { ...m, content: "" } : m
-        ),
-      })),
-      cueDirectChats: (snap.cueDirectChats ?? []).map((c) => ({
-        ...c,
-        messages: c.messages.map((m) =>
-          m.status === "streaming" ? { ...m, content: "" } : m
-        ),
-        archivedTopics: (c.archivedTopics ?? []).map((topic) => ({
-          ...topic,
-          messages: topic.messages.map((m) =>
-            m.status === "streaming" ? { ...m, content: "" } : m
-          ),
-        })),
-      })),
+  const equal = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+      return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      return a.every((item, i) => equal(item, b[i]));
+    }
+    const aObj = a as Record<string, unknown>;
+    const bObj = b as Record<string, unknown>;
+    const aKeys = Object.keys(aObj);
+    if (aKeys.length !== Object.keys(bObj).length) return false;
+    const bothStreaming = aObj.status === "streaming" && bObj.status === "streaming";
+    return aKeys.every((key) => {
+      if (bothStreaming && key === "content") return true;
+      return Object.prototype.hasOwnProperty.call(bObj, key) && equal(aObj[key], bObj[key]);
     });
-    return JSON.stringify(stripStreaming(prev)) === JSON.stringify(stripStreaming(next));
+  };
+  try {
+    return equal(prev, next);
   } catch {
     return false;
   }
@@ -24756,13 +24948,15 @@ async function bootstrap(): Promise<void> {
         const snapForRegion = snapshot;
         scheduleLocalRegionUpdate(() => {
           if (!msgContainer.isConnected) return;
-          msgContainer.innerHTML = renderGroupMessagesHtml(snapForRegion, nextGroup, memberAliases);
+          // keyed reconcile：未变行复用 DOM，流式行保留局部绘制版。
+          reconcileRegionChildren(
+            msgContainer,
+            renderGroupMessagesHtml(snapForRegion, nextGroup, memberAliases),
+            new Set(
+              nextGroup.messages.filter((m) => m.status === "streaming").map((m) => m.id)
+            )
+          );
           bindGroupMessageRegionEvents(snapForRegion, msgContainer);
-          const boardEl = document.querySelector<HTMLElement>(".group-task-board");
-          if (boardEl) {
-            boardEl.outerHTML = renderGroupTaskBoardHtml(snapForRegion, nextGroup);
-            bindGroupMsgViewControls(document);
-          }
           bindChatMessageScrollTracking();
           // 局部渲染不走全量 render 的水合：>256KB 截图 url 为空、
           // 只剩 localPath，不补水合就是无 src 空图（真机截图
@@ -24827,15 +25021,20 @@ async function bootstrap(): Promise<void> {
           const snapForRegion = snapshot;
           scheduleLocalRegionUpdate(() => {
             if (!container.isConnected) return;
-            container.innerHTML =
+            reconcileRegionChildren(
+              container,
               renderHistory(page) +
-              renderDirectMessagesHtml(
-                snapForRegion,
-                cfg,
-                page,
-                chat.messages,
-                isMobilePlatform(snapForRegion.platform)
-              );
+                renderDirectMessagesHtml(
+                  snapForRegion,
+                  cfg,
+                  page,
+                  chat.messages,
+                  isMobilePlatform(snapForRegion.platform)
+                ),
+              new Set(
+                chat.messages.filter((m) => m.status === "streaming").map((m) => m.id)
+              )
+            );
             bindChatMessageScrollTracking();
             hydrateCachedMediaElements();
             restoreScrollPosition();

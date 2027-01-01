@@ -18,7 +18,44 @@ export type MarkdownRenderOptions = {
   renderPlain: (text: string) => string;
   copyCodeLabel: string;
   toolLabel: (kind: "phone" | "desktop", intent: string | null) => string;
+  // 过程折叠（Alma 式信息分层）：工具步骤/思考块/超长代码默认
+  // 收成一行，点开看细节，正文只露结论。只给成员回复开，
+  // 用户自己发的消息不折。streaming 时未闭合的思考块展开直播，
+  // 未闭合的超长代码不折（看着它长），闭合后自动收起。
+  foldProcess?: boolean;
+  streaming?: boolean;
+  processLabel?: (kind: "thinking" | "code", detail: string) => string;
+  toolStepLabel?: (
+    kind: "phone" | "desktop",
+    intent: string | null,
+    tools: string[]
+  ) => string;
 };
+
+// 超长代码折叠线：代码常是结论本身，短代码照常全露；
+// 超过这个行数才收成一行（点开+复制都在）。
+export const FOLD_CODE_MIN_LINES = 24;
+
+function processKey(kind: string, summary: string, body: string): string {
+  let h = 5381;
+  const s = `${kind}\u0001${summary}\u0001${body.length}\u0001${body.slice(0, 200)}`;
+  for (let i = 0; i < s.length; i += 1) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+function processRowHtml(
+  kind: string,
+  summary: string,
+  bodyHtml: string,
+  bodyText: string,
+  open = false
+): string {
+  const key = processKey(kind, summary, bodyText);
+  if (!bodyHtml) {
+    return `<div class="md-process md-process-${kind}" data-process-key="${key}"><span class="md-process-summary">${escapeHtml(summary)}</span></div>`;
+  }
+  return `<details class="md-process md-process-${kind}" data-process-key="${key}"${open ? " open" : ""}><summary class="md-process-summary">${escapeHtml(summary)}</summary><div class="md-process-body">${bodyHtml}</div></details>`;
+}
 
 type FenceRun = { ch: string; len: number; info: string };
 
@@ -351,10 +388,17 @@ function codeBlockHtml(lang: string, code: string, opts: MarkdownRenderOptions):
   return `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${escapeHtml(opts.copyCodeLabel)}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
 }
 
+const TOOL_INFO_RE = /^(fleet-phone|fleet_phone|diehao-desktop)\b/;
+const THINK_OPEN_RE = /^\s*<(thinking|think)>\s?(.*)$/i;
+
 // 正文渲染入口：逐行围栏扫描 + 块级 markdown。气泡标记在此统一
 // 剥除（拆多气泡由调用方先 splitBubbles 分段再逐段调用）。
 export function renderMarkdownHtml(content: string, opts: MarkdownRenderOptions): string {
-  const normalized = humanizeToolBlocks(content.replace(/\r\n/g, "\n"), opts.toolLabel);
+  // 折叠模式下工具块不走人话化预处理，扫描时直接成步骤行；
+  // 非折叠保持旧口径（[操控手机：…] 行内文本）。
+  const normalized = opts.foldProcess
+    ? stripBubbleMarkers(content.replace(/\r\n/g, "\n"))
+    : humanizeToolBlocks(content.replace(/\r\n/g, "\n"), opts.toolLabel);
   const lines = normalized.split("\n");
   const out: string[] = [];
   let textLines: string[] = [];
@@ -366,6 +410,45 @@ export function renderMarkdownHtml(content: string, opts: MarkdownRenderOptions)
   };
   let i = 0;
   while (i < lines.length) {
+    // 思考块：<thinking>/<think> … </…>，折成一行；流式未闭合
+    // 时展开直播，闭合后收起。块内按普通 markdown 渲染（不再
+    // 递归折叠，工具块在里面只人话化）。
+    const thinkOpen = opts.foldProcess ? THINK_OPEN_RE.exec(lines[i]) : null;
+    if (thinkOpen) {
+      flushText();
+      const tag = thinkOpen[1].toLowerCase();
+      const closeTag = `</${tag}>`;
+      const bodyLines: string[] = [];
+      let rest = thinkOpen[2];
+      let closed = false;
+      for (;;) {
+        const at = rest.toLowerCase().indexOf(closeTag);
+        if (at >= 0) {
+          bodyLines.push(rest.slice(0, at));
+          closed = true;
+          i += 1;
+          // 闭合标签后同行还有正文：塞回文本行，不吞结论。
+          const tail = rest.slice(at + closeTag.length).trim();
+          if (tail) textLines.push(tail);
+          break;
+        }
+        bodyLines.push(rest);
+        i += 1;
+        if (i >= lines.length) break;
+        rest = lines[i];
+      }
+      const body = bodyLines.join("\n").trim();
+      const summary = opts.processLabel
+        ? opts.processLabel("thinking", "")
+        : "思考过程";
+      const bodyHtml = body
+        ? renderMarkdownHtml(body, { ...opts, foldProcess: false, streaming: false })
+        : "";
+      out.push(
+        processRowHtml("thinking", summary, bodyHtml, body, !closed && Boolean(opts.streaming))
+      );
+      continue;
+    }
     const run = fenceRunOf(lines[i]);
     if (!run) {
       textLines.push(lines[i]);
@@ -375,18 +458,54 @@ export function renderMarkdownHtml(content: string, opts: MarkdownRenderOptions)
     flushText();
     const lang = run.info.split(/\s+/)[0] || "text";
     const codeLines: string[] = [];
+    // 工具块同行 JSON：信息串里工具名之后的部分算 body 首行。
+    if (opts.foldProcess && TOOL_INFO_RE.test(run.info)) {
+      const rest = run.info.replace(TOOL_INFO_RE, "").trim();
+      if (rest) codeLines.push(rest);
+    }
     i += 1;
+    let closed = false;
     while (i < lines.length) {
       const close = fenceRunOf(lines[i]);
       if (close && close.ch === run.ch && close.len >= run.len && !close.info) {
         i += 1;
+        closed = true;
         break;
       }
       codeLines.push(lines[i]);
       i += 1;
     }
+    const code = codeLines.join("\n");
+    if (opts.foldProcess && TOOL_INFO_RE.test(run.info)) {
+      // 工具步骤行：只露人话意图+工具名，参数永不露出
+      // （可能含输入文本/口令）。
+      const kind = run.info.includes("desktop") ? "desktop" : "phone";
+      const intent = /"intent"\s*:\s*"([^"]{1,60})"/.exec(code)?.[1] ?? null;
+      const tools = Array.from(
+        new Set(Array.from(code.matchAll(/"tool"\s*:\s*"([^"]{1,60})"/g), (m) => m[1]))
+      ).slice(0, 6);
+      const summary = opts.toolStepLabel
+        ? opts.toolStepLabel(kind, intent, tools)
+        : opts.toolLabel(kind, intent).replace(/^\[|\]$/g, "");
+      const bodyHtml = tools.length
+        ? `<div class="md-process-tools">${tools.map(escapeHtml).join(" · ")}</div>`
+        : "";
+      out.push(processRowHtml(`tool-${kind}`, summary, bodyHtml, code));
+      continue;
+    }
+    if (
+      opts.foldProcess &&
+      closed &&
+      codeLines.length > FOLD_CODE_MIN_LINES
+    ) {
+      const summary = opts.processLabel
+        ? opts.processLabel("code", `${lang} · ${codeLines.length}`)
+        : `代码 · ${lang} · ${codeLines.length} 行`;
+      out.push(processRowHtml("code", summary, codeBlockHtml(lang, code, opts), code));
+      continue;
+    }
     // 未闭合围栏：codeLines 已吞到文末，照常成块（不截断）。
-    out.push(codeBlockHtml(lang, codeLines.join("\n"), opts));
+    out.push(codeBlockHtml(lang, code, opts));
   }
   flushText();
   return out.join("");

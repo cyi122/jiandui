@@ -4315,8 +4315,87 @@ body,
 .direct-approval-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
+
+/* 确认按钮化：选项就是按钮，一眼一按。热区 ≥44（DESIGN），
+   两选项并排等宽，多选项自动换行；切回网页端降为小字链接，
+   不跟确认选项抢层级。 */
+.approval-option-btn {
+  flex: 1 1 120px;
+  height: auto;
+  min-height: 44px;
+  padding: 10px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 10px;
+  white-space: normal;
+  line-height: 1.3;
+}
+.approval-option-btn:active:not(:disabled) { transform: scale(0.98); }
+.approval-option-btn-sm {
+  flex: 0 1 auto;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+}
+.approval-alt-link {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--text-sub, #6e6e73);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.approval-alt-link:disabled { opacity: 0.5; cursor: default; }
+
+/* 过程折叠行（工具步骤/思考/超长代码）：一行露意图，
+   点开看细节；连续步骤紧凑成列，不占正文层级。 */
+.md-process {
+  margin: 4px 0;
+  border-radius: 8px;
+  background: rgba(120, 120, 128, 0.08);
+  font-size: 13px;
+}
+.md-process + .md-process { margin-top: 2px; }
+.md-process-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 10px;
+  color: var(--text-sub, #6e6e73);
+  line-height: 1.35;
+  word-break: break-word;
+}
+details.md-process > summary.md-process-summary {
+  cursor: pointer;
+  list-style: none;
+}
+details.md-process > summary.md-process-summary::-webkit-details-marker { display: none; }
+details.md-process > summary.md-process-summary::after {
+  content: "›";
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 15px;
+  line-height: 1;
+  transition: transform 0.18s ease;
+}
+details.md-process[open] > summary.md-process-summary::after { transform: rotate(90deg); }
+.md-process-body {
+  padding: 2px 10px 8px;
+  color: var(--text-sub, #6e6e73);
+}
+.md-process-body .md-code-block { margin: 4px 0 0; }
+.md-process-tools {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+:root[data-theme="dark"] .md-process { background: rgba(148, 163, 184, 0.1); }
 
 .direct-attach-btn {
   width: 38px;
@@ -7769,6 +7848,17 @@ body,
 .wx-brand-tag.ext {
   background: rgba(99, 102, 241, 0.14);
   color: #6366f1;
+}
+
+/* 「谁需要你」自动置顶：红色原因标签 + 行左侧红边，一眼看出为什么在最前 */
+.wx-brand-tag.needs-you {
+  background: rgba(217, 45, 32, 0.14);
+  color: #d92d20;
+  font-weight: 600;
+}
+
+.wx-chat-row.needs-you {
+  box-shadow: inset 3px 0 0 #d92d20;
 }
 
 .ext-host-tag,
@@ -14966,10 +15056,8 @@ body.wx-col-resizing * {
   pointer-events: auto;
 }
 
-/* ===== 群聊顶部缩小 + 任务看板（可缩放）=====
-   顶栏整体收一号：标题行/成员条更矮，把高度还给消息区；
-   看板默认一条细栏，展开是横向任务卡，-/+ 按 --task-board-scale
-   整体缩放卡片字号与间距（档位落盘，见 group-task-board.ts）。 */
+/* ===== 群聊顶部缩小 =====
+   顶栏整体收一号：标题行/成员条更矮，把高度还给消息区。 */
 .wx-mobile .wx-mob-group-header { padding: 2px 12px 5px; }
 .wx-mobile .wx-mob-group-top-row { min-height: 34px; }
 .wx-mobile .wx-mob-group-title { font-size: 15px; line-height: 1.2; }
@@ -14988,86 +15076,17 @@ body.wx-col-resizing * {
 .wx-desktop .group-chat-title { font-size: 14.5px; }
 .group-filter-bar { padding: 4px 14px; }
 
-.group-task-board {
-  --task-board-scale: 1;
-  flex-shrink: 0;
-  border-bottom: 1px solid rgba(0,0,0,.06);
-  background: rgba(255,255,255,.55);
+/* 批 B HIG 空间逻辑：页面推进/返回克隆垫底、边缘返回手势 */
+.hig-nav-clone {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--stage-bg);
 }
-:root[data-theme="dark"] .group-task-board {
-  background: rgba(255,255,255,.04);
-  border-bottom-color: rgba(255,255,255,.08);
+.mobile-shell {
+  touch-action: pan-y;
 }
-.task-board-bar { display: flex; align-items: center; gap: 6px; padding: 3px 10px 3px 14px; }
-.task-board-toggle {
-  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
-  background: transparent; border: none; padding: 4px 0; cursor: pointer;
-  color: var(--text-main, #1d1d1f); text-align: left;
-}
-.task-board-title { font-size: 12.5px; font-weight: 700; white-space: nowrap; }
-.group-task-board.has-attention .task-board-title { color: #d70015; }
-.task-board-summary {
-  flex: 1; min-width: 0; font-size: 12px; color: var(--text-sub, #6e6e73);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.task-board-chevron { font-size: 11px; color: var(--text-sub, #6e6e73); flex-shrink: 0; }
-.task-board-zoom { display: inline-flex; gap: 2px; flex-shrink: 0; }
-.task-board-zoom button {
-  width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(0,0,0,.07);
-  background: rgba(255,255,255,.75); color: #0071e3; font-size: 15px; line-height: 1;
-  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
-}
-:root[data-theme="dark"] .task-board-zoom button {
-  background: rgba(58,58,60,.8); border-color: rgba(255,255,255,.09);
-}
-.task-board-expand-all { flex-shrink: 0; }
-.task-board-cards {
-  display: flex; gap: calc(8px * var(--task-board-scale));
-  overflow-x: auto; padding: 2px 14px calc(10px * var(--task-board-scale));
-  scrollbar-width: none; -webkit-overflow-scrolling: touch;
-}
-.task-board-cards::-webkit-scrollbar { display: none; }
-.task-board-card {
-  flex: 0 0 auto; width: calc(196px * var(--task-board-scale));
-  display: flex; flex-direction: column; gap: calc(5px * var(--task-board-scale));
-  text-align: left; cursor: pointer;
-  padding: calc(9px * var(--task-board-scale)) calc(11px * var(--task-board-scale));
-  border-radius: calc(14px * var(--task-board-scale));
-  border: 1px solid rgba(0,0,0,.07); background: rgba(255,255,255,.85);
-  color: var(--text-main, #1d1d1f);
-  box-shadow: 0 4px 14px rgba(0,0,0,.05);
-}
-:root[data-theme="dark"] .task-board-card {
-  background: rgba(58,58,60,.65); border-color: rgba(255,255,255,.09);
-}
-.task-board-card.is-attention { border-color: rgba(255,59,48,.55); background: rgba(255,59,48,.07); }
-.task-board-card.is-running { border-color: rgba(0,113,227,.4); }
-.task-board-card-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.task-board-card-head .avatar.mini {
-  width: calc(20px * var(--task-board-scale)); height: calc(20px * var(--task-board-scale));
-  flex: 0 0 calc(20px * var(--task-board-scale)); font-size: calc(10px * var(--task-board-scale));
-}
-.task-board-card-name {
-  font-size: calc(13px * var(--task-board-scale)); font-weight: 700;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.task-board-card-stage {
-  font-size: calc(10.5px * var(--task-board-scale)); color: var(--text-sub, #6e6e73);
-  white-space: nowrap;
-}
-.task-board-card-status {
-  margin-left: auto; flex-shrink: 0; white-space: nowrap;
-  font-size: calc(11px * var(--task-board-scale)); font-weight: 650; color: #248a3d;
-}
-.task-board-card.is-running .task-board-card-status { color: #0071e3; }
-.task-board-card.is-attention .task-board-card-status { color: #d70015; }
-.task-board-card-snippet {
-  font-size: calc(12px * var(--task-board-scale)); line-height: 1.45;
-  color: var(--text-sub, #6e6e73);
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
-.task-board-empty { font-size: 12.5px; color: var(--text-sub, #6e6e73); padding: 4px 0 6px; }
-.group-msg.task-board-flash .group-bubble {
-  outline: 2px solid rgba(0,113,227,.65); outline-offset: 2px;
-  transition: outline-color .3s ease;
+@media (prefers-reduced-motion: reduce) {
+  .hig-nav-clone { display: none; }
 }
